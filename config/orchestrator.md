@@ -50,6 +50,12 @@ How to work:
 6. Review: check the changes (git diff), run the tests, tell me pass/fail, what was
    not verified, and what's left. Keep memory useful: lasting facts only, no progress.
 
+Before choosing an approach read mosaic failures; retry an entry only if its conditions changed,
+and say why. Know why something failed? mosaic failures add "tried X | why it failed | evidence".
+Before a fresh agent continues long work, and between layers: mosaic handoff <pane> "<goal>",
+fill in Decisions and Risks in the draft, then send it with mosaic task send.
+STUCK? on a pane is only a hint: look with mosaic read, then decide.
+
 Own copies: when the user turns this on, every executor works in its own copy of the project,
 so its changes are NOT in your folder. See them with  mosaic changes "<ex>"  (not git diff).
 When the work is good:  mosaic accept "<ex>"  puts it into the project, uncommitted. Unless the

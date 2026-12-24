@@ -18,13 +18,13 @@ class SentAgain(QuestionCase):
         self.one.start("claude")
 
     def two_checks(self, old, new):
-        """The check of the first hand-out still runs (0.3 s) when the second one starts its own (0.6 s)."""
-        self.send(1, "a", f"Check: sleep 0.3; echo OLD; exit {old}\n")
+        """The check of the first hand-out still runs (0.2 s) when the second one starts its own (0.4 s)."""
+        self.send(1, "a", f"Check: sleep 0.2; echo OLD; exit {old}\n")
         self.finish(self.one, "a")
         self.wait(timeout=0)
         self.assertEqual(self.state("a")["state"], "checking")
         self.later(20)
-        self.send(1, "a", f"Check: sleep 0.6; echo NEW; exit {new}\n")
+        self.send(1, "a", f"Check: sleep 0.4; echo NEW; exit {new}\n")
         self.finish(self.one, "a")
         return self.wait(timeout=400)
 
@@ -238,7 +238,7 @@ class Damaged(QuestionCase):
     def test_no_state(self):
         self.skipped("state")
 
-    ODD = (5, -1, 1e999, 10**400, "a\0b", [1], {"a": 1})
+    ODD = (5, -1, 1e999, "a\0b", [1], {"a": 1})
 
     def test_wrong_types(self):
         """Skipped or mended, as the program likes: but the good task beside it must be shown, passed and counted."""

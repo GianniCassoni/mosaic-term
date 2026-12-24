@@ -7,7 +7,9 @@ MOSAIC_PROGRAM=/some/copy tests another copy of the program.
 import ast
 import atexit
 import contextlib
+import copy
 import functools
+import html
 import importlib.machinery
 import importlib.util
 import inspect
@@ -15,6 +17,7 @@ import io
 import itertools
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -190,7 +193,12 @@ def program_tree():
 
 def plain_values(cls):
     """What __init__ of this class of the program sets to plain values, like {} or None: the state the methods below start with."""
-    body = next(n for n in program_tree().body if isinstance(n, ast.ClassDef) and n.name == cls.__name__).body
+    return copy.deepcopy(find_plain_values(cls.__name__))
+
+
+@functools.lru_cache(None)                      # the search takes long, and every fake pane needs it
+def find_plain_values(name):
+    body = next(n for n in program_tree().body if isinstance(n, ast.ClassDef) and n.name == name).body
     init = next(n for n in body if isinstance(n, ast.FunctionDef) and n.name == "__init__")
     found = {}
     for line in ast.walk(init):
@@ -211,7 +219,7 @@ class AgentPane(mosaic.Pane):
     def __init__(self, window, number):         # not the program's: that one builds the terminal
         vars(self).update(plain_values(mosaic.Pane))
         self.app, self.idx, self.name, self.callsign = window, number - 1, f"executor {number}", f"ex {number}"
-        self.role, self.team, self.copy, self.view, self.window, self.queue = "exec", 1, None, "term", None, []
+        self.role, self.team, self.copy, self.view, self.window, self.queue, self.accent = "exec", 1, None, "term", None, [], "#d97757"
         self.last_output, self.pid, self.argv, self.talk, self.typed = window.clock.now, 1, None, None, []
 
     def start(self, tool, talk=None):
@@ -261,7 +269,7 @@ class Window:
 
     def __init__(self, clock, folder, panes=2):
         vars(self).update(plain_values(mosaic.Mosaic))
-        self.clock, self.folder, self.said = clock, folder, []
+        self.clock, self.folder, self.said, self.viewed, self.focused, self.popover = clock, folder, [], [], [], None
         self.tokens, self.layout_theme, self.strict_checks = mosaic.TokenMeter(), None, False       # every check is allowed
         self.panes = [AgentPane(self, n) for n in range(1, panes + 1)]
 
@@ -318,8 +326,134 @@ class Window:
     def refresh_controls(self):
         pass
 
+    # what a click opens is only noted
+    def view_file(self, path):
+        self.viewed.append(path)
+
+    def focus_pane(self, pane):
+        self.focused.append(pane)
+
+    def set_board_label(self, done, total):
+        self.board_label = (done, total)
+
+    def show_banner(self, text, _buttons=(), *_more, **_options):
+        self.said.append(text)
+
+    def popover_box(self, _anchor, title, *_more, **_options):
+        self.popover = Widget(label=title)
+        return Widget(), self.popover
+
+    def menu_item(self, label, detail, action, *_more, **_options):
+        item = Widget(label=f"{label} {detail}")
+        item.connect("clicked", lambda *_: action())
+        self.popover.add(item)
+        return item
+
     def attention(self, text):
         self.said.append(text)
+
+
+# ---------------------------------------------------------------- widgets that only remember what they show
+class Widget:
+    """Stands in for every GTK widget: its text, tooltip, style classes, children and what a click does."""
+
+    def __init__(self, *_args, label="", tooltip_text=None, **_options):
+        self.text, self.tooltip, self.children, self.classes, self.clicked = label, tooltip_text, [], set(), []
+
+    def set_markup(self, markup):
+        self.markup, self.text = markup, html.unescape(re.sub(r"<[^>]*>", "", markup))
+
+    def set_text(self, text):
+        self.text = text
+
+    set_label = set_text
+
+    def set_tooltip_text(self, text):
+        self.tooltip = text
+
+    def add(self, child, *_args):
+        self.children.append(child)
+
+    pack_start = pack_end = add
+
+    def get_child(self):
+        return self.children[-1] if self.children else None
+
+    def get_style_context(self):
+        return types.SimpleNamespace(add_class=self.classes.add, remove_class=self.classes.discard, has_class=self.classes.__contains__)
+
+    def connect(self, signal, action, *args):
+        if signal == "clicked":
+            self.clicked.append(lambda: action(self, *args))
+
+    def click(self):
+        with mock.patch.object(mosaic, "Gtk", FakeGtk()):
+            for action in self.clicked:
+                action()
+
+    def destroy(self):
+        pass
+
+    def every(self):
+        yield self
+        for child in self.children:
+            yield from child.every()
+
+    def words(self):
+        return " \n".join(w.text for w in self.every() if w.text)
+
+    def button(self, text):
+        """The one button that shows this text."""
+        found = [w for w in self.every() if w.clicked and text in w.words()]
+        assert len(found) == 1, f"{len(found)} buttons with {text!r} in:\n{self.words()}"
+        return found[0]
+
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return lambda *_args, **_options: None
+
+
+class FakeGtk:
+    """The real names; every kind of widget is a Widget."""
+
+    def __getattr__(self, name):
+        real = getattr(REAL_GTK, name)
+        return Widget if isinstance(real, type) and issubclass(real, REAL_GTK.Widget) else real
+
+
+REAL_GTK = mosaic.Gtk
+
+
+class Board(Widget):
+    """The program's task board of a Window, drawn with such widgets."""
+
+    def __init__(self, window):
+        super().__init__()
+        vars(self).update(plain_values(mosaic.TaskBoard))
+        self.app = window
+
+    def __getattr__(self, name):
+        found = inspect.getattr_static(mosaic.TaskBoard, name, None)
+        if inspect.isfunction(found):
+            return found.__get__(self)
+        return getattr(mosaic.TaskBoard, name) if isinstance(found, staticmethod) or name.isupper() else super().__getattr__(name)
+
+    def add(self, child, *_args):
+        self.children = [child]                 # it shows one box, and a new one each time something changes
+        self.drawn = vars(self).get("drawn", 0) + 1
+
+    def get_visible(self):
+        return True
+
+    def get_vadjustment(self):
+        return types.SimpleNamespace(get_value=lambda: 0, set_value=lambda _value: None)
+
+    def look(self):
+        """Refresh it, as the window does all the time, and give back all that it shows."""
+        with mock.patch.object(mosaic, "Gtk", FakeGtk()):
+            self.refresh()
+        return self.words()
 
 
 # ---------------------------------------------------------------- a project with tasks
@@ -536,6 +670,29 @@ class QuestionCase(PaneCase):
 
     def state_file(self, name="a"):
         return mosaic.Task(f".tasks/{name}.md").file("json")
+
+
+# ---------------------------------------------------------------- which files are opened
+OPENED = None                                   # a list while somebody looks
+
+
+def _note_opened(event, args):
+    if OPENED is not None and event == "open" and isinstance(args[0], (str, bytes, os.PathLike)):
+        OPENED.append(os.path.abspath(os.fsdecode(args[0])))
+
+
+sys.addaudithook(_note_opened)                  # sees every way to open a file, in every thread; it can't be taken away again
+
+
+@contextlib.contextmanager
+def watch_open():
+    """A list that fills with the path of every file this process opens."""
+    global OPENED
+    OPENED = []
+    try:
+        yield OPENED
+    finally:
+        OPENED = None
 
 
 # ---------------------------------------------------------------- lines of the history

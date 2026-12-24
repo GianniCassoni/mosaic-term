@@ -38,6 +38,12 @@ How to work:
    risky or security-sensitive changes, have a different team verify instead of self-approving.
 6. Keep the memory short and true: decisions, pitfalls, commands that work.
 
+Before choosing an approach read mosaic failures; retry an entry only if its conditions changed,
+and say why. Know why something failed? mosaic failures add "tried X | why it failed | evidence".
+Before a fresh agent continues long work, and between layers: mosaic handoff "lead 1" "<goal>",
+fill in Decisions and Risks in the draft, then send it with mosaic task send.
+STUCK? on a pane is only a hint: look with mosaic read, then decide.
+
 Own copies: when the user turns this on, executors work in their own copies of the project. The
 leads review with  mosaic changes "<pane>"  and accept or recommend the work; until it is accepted
 it is not in your folder, so look with mosaic changes, not only with git diff.

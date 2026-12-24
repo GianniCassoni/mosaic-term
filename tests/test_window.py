@@ -90,7 +90,7 @@ for text in sys.stdin:
             times = sum(name + ".done.md" in line for line in f)
         with open(home + "/plan.json") as f:
             tokens, good = json.load(f)[name][times - 1]
-        time.sleep(0.3)
+        time.sleep(0.1)
         use(tokens)
         with open(name + ".result", "w") as f:
             f.write("0" if good else "1")
@@ -99,6 +99,16 @@ for text in sys.stdin:
     tell("Stop")
     print("done >", flush=True)
 '''.replace("OPUS", OPUS).replace("CODEX", CODEX).replace("TESTS", os.path.dirname(os.path.abspath(__file__)))
+
+
+# the program as a command. `task wait` looks once a second whether something has happened; here five times, for a shorter test
+COMMAND = """
+import runpy, sys, time
+sleep = time.sleep
+time.sleep = lambda seconds: sleep(min(seconds, 0.2))
+sys.argv[0] = "PROGRAM"
+runpy.run_path("PROGRAM", run_name="__main__")
+""".replace("PROGRAM", PROGRAM)
 
 
 def display(case, env):
@@ -164,7 +174,7 @@ class Window(unittest.TestCase):
             script(f"{bin_}/{tool}", f"#!{sys.executable}\n{AGENT}")
         for tool in ("notify-send", "xdg-open", "code", "gnome-open"):       # nothing may reach the real desktop
             script(f"{bin_}/{tool}", "#!/bin/sh\nexit 1\n")
-        script(bin_ + "/mosaic", f'#!/bin/sh\nexec "{sys.executable}" "{PROGRAM}" "$@"\n')
+        script(bin_ + "/mosaic", f"#!{sys.executable}\n{COMMAND}")
         shutil.copy(BIN + "/mosaic-signal", cls.home + "/.local/bin/mosaic-signal")
         with open(cls.home + "/.bashrc", "w") as f:
             f.write("PS1='$ '\nunset HISTFILE\n")
@@ -275,13 +285,13 @@ class Window(unittest.TestCase):
                               ".tasks/dear.md": ("failed", True, [(CODEX, 12_000)]),
                               ".tasks/gem.md": ("passed", False, [(NEON, 3000)])})
         with self.subTest("list and costs"):
-            shown = self.in_the_lead_pane("mosaic task list").splitlines()
+            shown, costs = self.in_the_lead_pane("(mosaic task list && echo ===== && mosaic task costs)").split("=====\n")
+            shown = shown.splitlines()
             lines = {name: next(ln for ln in shown if f".tasks/{name}.md" in ln) for name in PLAN}
             self.assertRegex(lines["retry"], r"^passed .* · 3k tokens · opus-4\.5$")
             self.assertRegex(lines["never"], r"^failed .* · 700 tokens · opus-4\.5$")
             self.assertRegex(lines["dear"], r"^failed .* · 12k of 10k tokens · gpt-5-codex$")
             self.assertRegex(lines["gem"], r"^passed .* · 3k tokens · .*neon")
-            costs = self.in_the_lead_pane("mosaic task costs")
             self.assertRegex(costs, r"(?m)^ *2 +1 +0 +4k .*opus-4\.5$")           # 3700 tokens for the one that passed
             self.assertRegex(costs, r"(?m)^ *1 +0 +0 +- .*gpt-5-codex$")
             self.assertRegex(costs, r"(?m)^ *1 +1 +1 +3k .*neon")
