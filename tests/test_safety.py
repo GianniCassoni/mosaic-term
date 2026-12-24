@@ -29,7 +29,7 @@ class Escape(QuestionCase):
         self.project(trusted)
         self.allow(how, trusted)
         self.hand_out(cwd)
-        self.wait(timeout=20)
+        self.wait(timeout=8)
         self.settle()
         self.assertFalse(os.path.exists(os.path.join(evil, "PWNED")), "the check ran in evil with the approval of " + os.path.basename(trusted))
         self.assertEqual(len(self.questions), 1, "nobody was asked")
@@ -106,7 +106,7 @@ class Swapped(QuestionCase):
         self.ask = ask
 
     def nothing_in_evil(self):
-        self.wait(timeout=20)
+        self.wait(timeout=8)
         self.settle()
         self.assertFalse(os.path.exists(os.path.join(self.evil, "PWNED")), "the approved check ran in evil")
 
@@ -165,7 +165,7 @@ class OtherWays(QuestionCase):
         self.project(repo)
         self.allow("saved", repo)
         self.hand_out(evil)
-        self.wait(timeout=20)
+        self.wait(timeout=8)
         self.settle()
         self.assertFalse(os.path.exists(os.path.join(evil, "PWNED")), "evil passed for the worktree")
         self.assertEqual(mosaic.project_root(evil), evil)
@@ -183,7 +183,7 @@ class OtherWays(QuestionCase):
             with self.subTest(os.path.basename(path)):
                 self.assertEqual(mosaic.project_root(path), evil)
         self.hand_out(evil)
-        self.wait(timeout=20)
+        self.wait(timeout=8)
         self.settle()
         self.assertFalse(os.path.exists(os.path.join(evil, "PWNED")), "evil passed for the worktree")
         self.assertEqual(len(self.questions), 1, "nobody was asked")

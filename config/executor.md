@@ -6,6 +6,10 @@ pane sends you tasks by typing them here; you cannot see its conversation.
   run destructive git/shell ops (git reset --hard, git push --force, rm -rf).
 - `mosaic memory` shows what the team already knows about this project; read it before
   you start. `mosaic recall "<words>"` searches past reports.
+- `mosaic failures` shows what was tried and did not work: read it before you choose an approach.
+  An entry is no ban, but retry only if the conditions changed, and say why.
+- Found out why an approach fails, and others would try it too?
+  `mosaic failures add "tried X | why it failed | evidence"`. Evidence: a number, a command or a report.
 - `mosaic skills` lists reusable instructions, `mosaic skill <name>` prints one.
 - Learned something lasting that others need (a pitfall, a command that works)?
   `mosaic memory add "<one short fact>"`. No progress reports there.

@@ -79,7 +79,7 @@ When you turn on **OWN COPY** in the bottom bar, each worker runs in its own det
 Tasks are plain Markdown files (typically under `.tasks/`), sent with `mosaic task send` and tracked outside the agents in `.mosaic/tasks/`. Optional header lines control coordination and verification:
 
 - `Files:` — declares which files or globs the task may modify. Mosaic refuses to send a second active task whose `Files:` overlap, unless chained with `After:` or forced with `--force`.
-- `Freeze:` — records SHA-256 hashes of protected files (such as existing tests) before the task starts. If any frozen file changes, Mosaic rejects the task immediately.
+- `Freeze:` — records SHA-256 hashes of protected files (such as existing tests) before the task starts. If any frozen file has changed when the worker reports, Mosaic rejects the task without running the check.
 - `After:` — holds a task until the named parent task completes, then delivers the parent's `.done.md` report along with the task (carrying over unaccepted work when own copies are enabled).
 - `Check:` — a shell command that must exit 0 before the task counts as done (900-second timeout). Failures bounce back to the worker up to 2 retries (3 attempts total) without waking the lead or orchestrator.
 - `Budget:` — for example `200k`: a limit on the task's new tokens over all attempts. Mosaic tells you at 80 % and, once it is used up, does not send a failed check back again. It never stops a running agent.
@@ -87,6 +87,81 @@ Tasks are plain Markdown files (typically under `.tasks/`), sent with `mosaic ta
 `mosaic task costs` shows, for each tool and model, how many tasks passed, how many at the first try, and the tokens per passed task, failed attempts included. Tokens are new input plus output, without cached re-reads, and not money. Claude Code, Codex and Antigravity are counted; when a session cannot be read, the task is marked as not counted. Work of Antigravity's subagents is not included.
 
 Because `Check:` runs shell commands proposed by agents, Mosaic requires approval by default (**strict mode**, shown as `AUTO-ALLOW OFF` in the bottom bar). Each new check offers **Refuse**, **Allow once** (runs once without saving), or **Always allow**. In strict mode, **Always allow** saves the exact `(project, command)` pair in `~/.config/mosaic-term/allowed-checks.json` so that exact command runs without asking again in that project, while every other command still asks; refusing a check in the current session overrides a saved rule. The `AUTO-ALLOW` button shows and removes saved rules, and switching it **ON** runs every check without asking (except those you refused), so use it only in projects you trust.
+
+## Invariants as checks
+
+A rule such as "energy is conserved" can be a check: write it as a command that exits non-zero when the rule is broken, name it in `Check:`, and protect its files with `Freeze:`. Mosaic then tests the rule after every attempt, whatever the agent says in its report.
+
+A small example: a harmonic oscillator whose energy may drift by at most 0.01 %. The code, `oscillator.py`:
+
+```python
+def step(x, v, dt):
+    """One step of x'' = -x (velocity Verlet)."""
+    v -= 0.5 * dt * x
+    x += dt * v
+    v -= 0.5 * dt * x
+    return x, v
+```
+
+The rule, `check_energy.py`:
+
+```python
+import math
+import sys
+
+from oscillator import step
+
+dt, steps = 0.01, 10_000
+x, v = 1.0, 0.0
+start = 0.5 * (x * x + v * v)
+for n in range(1, steps + 1):
+    x, v = step(x, v, dt)
+    drift = abs(0.5 * (x * x + v * v) - start) / start
+    if not drift < 1e-4:                          # "not <" also catches NaN
+        sys.exit(f"energy is not conserved: drift {drift:.1e} at step {n}")
+if not abs(x - math.cos(dt * steps)) < 1e-2:      # a step that does nothing conserves energy too
+    sys.exit(f"wrong position: {x:.4f}")
+print(f"ok: energy drift {drift:.1e} after {steps} steps")
+```
+
+The task file:
+
+```markdown
+# Task: make the oscillator faster
+
+Speed up `step` in `oscillator.py`. The energy must stay conserved.
+
+Files: oscillator.py
+Freeze: check_energy.py
+Check: python3 check_energy.py
+```
+
+If the worker replaces the scheme with explicit Euler, the check ends with `energy is not conserved: drift 2.0e-04 at step 2`, and the worker gets that message back (up to 2 retries). If it loosens the limit in `check_energy.py` instead, Mosaic rejects the task without running the check.
+
+- Test more than the invariant: a step that does nothing conserves energy perfectly, so the example also compares the position with the exact solution.
+- Freeze everything the check relies on: the script, reference data, settings. Not the code the task is about.
+- Choose the limit from the known error of the method, not from what the present code happens to give.
+- A passed check shows only what it tests. Still read the changes.
+
+## Memory, failures and handoffs
+
+Three kinds of plain Markdown files keep what a new agent needs to know. The `NOTES` row in the task board (`Ctrl+Shift+T`) shows how many there are. A click opens the file in Mosaic's own viewer; with several handoffs you get a list first, newest on top.
+
+- **Memory** (`.mosaic/memory.md`): lasting facts about the project.
+- **Failures** (`.mosaic/failures.md`): what was tried and why it did not work, so that the next agent does not repeat it:
+
+  ```bash
+  mosaic failures add "tried explicit Euler, dt=0.01 | energy grows without limit | python3 check_energy.py"
+  ```
+
+  An entry is a finding with its conditions, not a ban: retry when the conditions have changed. The same finding is not added twice; other numbers or other words make it a new one. After a task has failed its last attempt, Mosaic prints the command with the path of the report, ready to complete. It never writes an entry by itself, because a failed check alone does not say why.
+- **Handoffs** (`.tasks/handoff-*.md`): `mosaic handoff PANE "next goal"` drafts a task file for whoever continues the work of a pane: its last three tasks with their results, the changed files, its open questions, and notes that match the goal or the changed files. Whatever is shortened names its source. No model is called, so it costs no tokens. Fill in **Decisions** and **Risks**, which Mosaic cannot know, then send it with `mosaic task send`. Text from reports is quoted and marked as information, so it cannot become a `Check:` or another field of the task. Mosaic does not open files whose names look like secrets (`.env`, `*.key`, `*token*` and similar).
+
+## When an agent repeats itself
+
+If an agent makes the same tool call with the same result 4 times in a row within 10 minutes, or alternates between two such calls for 4 rounds, its pane shows `STUCK?`. The task board and `mosaic status` show it too. With `AUTO-ALLOW OFF` you also get one desktop notification if another window is in front. It is only a hint: Mosaic does not type into the pane, stop it or restart it. Point at the badge to see what repeats; a click hides it until something else happens.
+
+Waiting and polling (`sleep`, `tail -f`, `mosaic task wait` and the like) do not count; when in doubt, Mosaic shows nothing. Claude Code and Codex are watched. **Antigravity is not**: its tool calls are stored together with the conversation text, which Mosaic does not read. An agent that goes round in circles with slightly different calls or results is not noticed either.
 
 ## Layouts
 
@@ -102,7 +177,7 @@ Every pane talks to the running window through `mosaic` (over a per-window Unix 
 
 | Command | Description |
 | --- | --- |
-| `mosaic status [--json]` | List every pane with its state (`idle`, `WORKING`, `DONE`, or `WAITS FOR THE USER'S APPROVAL`), command, quiet time, and folder. |
+| `mosaic status [--json]` | List every pane with its state (`idle`, `WORKING`, `DONE`, or `WAITS FOR THE USER'S APPROVAL`), command, quiet time, and folder. A pane that repeats itself is marked `STUCK?`. |
 | `mosaic send PANE "text" [--no-enter] [--queue]` | Type text into a pane and press Enter. Pass `-` to read from stdin; `--queue` waits until the pane is free. |
 | `mosaic read PANE [-n N] [--json]` | Print the last `N` lines of a pane's terminal output (default `40`). |
 | `mosaic wait PANE [PANE ...] [--quiet S] [--timeout S]` | Block until the listed panes stay quiet for `S` seconds (defaults: `--quiet 20`, `--timeout 100`). |
@@ -116,7 +191,9 @@ Every pane talks to the running window through `mosaic` (over a per-window Unix 
 | `mosaic accept PANE` | Apply a worker's own-copy changes into the project uncommitted (or recommend them to the user when `ACCEPT: YOU` is set). |
 | `mosaic whoami` | Print the current pane's number, name, role, team, and subordinates. |
 | `mosaic memory [add "fact" \| patch "old" "new" \| remove "text"]` | Read or update shared project notes in `.mosaic/memory.md` (4000-character cap; `patch` and `remove` are restricted to leads, orchestrators, and the user). |
-| `mosaic recall "words"` | Search `.mosaic/memory.md` and past `.tasks/**/*.md` files for lines matching all given words. |
+| `mosaic failures [add "tried X \| why it failed \| evidence" \| patch "old" "new" \| remove "text"]` | List or record approaches that did not work, in `.mosaic/failures.md` (8000-character cap; `patch` and `remove` are restricted to leads, orchestrators, and the user). |
+| `mosaic handoff PANE "next goal"` | Draft a task file in `.tasks/` that hands the work of a pane to the next agent. Sends nothing. |
+| `mosaic recall "words"` | Search `.mosaic/memory.md`, `.mosaic/failures.md` and past `.tasks/**/*.md` files for lines matching all given words. |
 | `mosaic skills` / `mosaic skill NAME` | List or print `SKILL.md` files discovered across `.agents`, `.claude`, `.codex`, `.pi`, and `.hermes` skill directories. |
 
 ## Keyboard shortcuts

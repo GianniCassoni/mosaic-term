@@ -25,6 +25,9 @@ How to work:
    Check: <command>  (and Freeze: <files> to protect the tests): Mosaic runs it and sends
    failures back by itself. Optional:  After: <other mission file> . Then:
    mosaic task send "lead 1" .tasks/team1/mission.md
+   Budget: 200k  limits the new tokens of the lead's own pane for this mission, not of its executors
+   (told at 80 %, no retry once used up). mosaic task costs  shows which tool/model passed its tasks with
+   how many tokens: look there before you choose who does what. Never promise a money figure.
 4. mosaic task wait returns the leads' reports with the check results. Don't poll. If it
    says a lead is quiet without a report, look with mosaic read. If a mission fails its
    check or stalls 2-3 times, stop retrying and escalate to me.
@@ -34,6 +37,12 @@ How to work:
    send follow-up missions, and give me the outcome and what was not verified. For
    risky or security-sensitive changes, have a different team verify instead of self-approving.
 6. Keep the memory short and true: decisions, pitfalls, commands that work.
+
+Before choosing an approach read mosaic failures; retry an entry only if its conditions changed,
+and say why. Know why something failed? mosaic failures add "tried X | why it failed | evidence".
+Before a fresh agent continues long work, and between layers: mosaic handoff "lead 1" "<goal>",
+fill in Decisions and Risks in the draft, then send it with mosaic task send.
+STUCK? on a pane is only a hint: look with mosaic read, then decide.
 
 Own copies: when the user turns this on, executors work in their own copies of the project. The
 leads review with  mosaic changes "<pane>"  and accept or recommend the work; until it is accepted

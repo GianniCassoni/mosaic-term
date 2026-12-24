@@ -68,7 +68,8 @@ class OldTaskFiles(ProjectCase):
         self.agent(*[(f"Result: try {n}", False) for n in range(1, 9)])
         self.client("send", "1", self.task_file("a", self.CHECK))
         self.assertEqual(self.wait(), "=== .tasks/a.md · ex 1 · CHECK STILL FAILS after 3 attempts (exit 1): echo running; exit $(cat good)\n"
-                                      "running\n--- report ---\nResult: try 3\n\n")
+                                      "running\n--- report ---\nResult: try 3\n"
+                                      "If you know why: mosaic failures add 'tried … | why … | .tasks/a.done.md'\n\n")
         self.assertEqual((self.state("a")["state"], self.state("a")["tries"]), ("failed", 2))
         for _ in range(3):                                      # nor when somebody waits for it again
             self.wait(".tasks/a.md")

@@ -25,9 +25,11 @@ Control a running Mosaic from any terminal (used by an orchestrator agent):
   mosaic reply 3 "answer"         answer question 3
   mosaic changes "ex 1"           what an EX changed
   mosaic accept "ex 1"            put the work of its own copy into the project
+  mosaic handoff "ex 1" "next goal"   write a draft task for the next agent: last tasks, changes, open problems
   mosaic whoami                   this pane's role, team and executors
   mosaic memory [add "fact" | patch "old" "new" | remove "text"]   the team's shared notes
-  mosaic recall "words"           search the notes and past task reports
+  mosaic failures [add "tried X | why it failed | evidence"]   what did not work, and why
+  mosaic recall "words"           search the notes, failures and past task reports
   mosaic skills | skill NAME      list / read the skills of every installed tool
   (a pane can be given by number or by name, e.g. "executor 1")
 
@@ -48,9 +50,12 @@ Shortcuts (inside any pane):
   Ctrl+plus / minus / 0   font size bigger / smaller / reset
   F11                     fullscreen
 """
+import collections
 import contextlib
 import fcntl
+import fnmatch
 import glob
+import hashlib
 import json
 import os
 import queue
@@ -62,6 +67,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import textwrap
 import threading
 import math
 from datetime import datetime
@@ -305,9 +311,11 @@ questions on <tt>board.md</tt> (Markdown + LaTeX math), shown live above the cha
 <tt>mosaic memory</tt>                        what the team knows about this project
 <tt>mosaic memory add "fact"</tt>             any agent can add; it is signed with its name
 <tt>mosaic memory patch "old" "new"</tt>, <tt>mosaic memory remove "text"</tt>   orchestrators and leads only
-<tt>mosaic recall "words"</tt>                search memory and past task reports
+<tt>mosaic failures</tt>                      what was tried and did not work; <tt>mosaic failures add "tried X | why it failed | evidence"</tt>
+<tt>mosaic recall "words"</tt>                search memory, failures and past task reports
 <tt>mosaic skills</tt>, <tt>mosaic skill NAME</tt>     list / read the skills of Claude, Codex, Pi, Hermes and <tt>.agents/skills</tt>
-Memory is one small file, <tt>.mosaic/memory.md</tt>, in the project (4000 characters, kept out of git).
+Two small files in the project, <tt>.mosaic/memory.md</tt> (4000 characters) and <tt>failures.md</tt> (8000), kept out of git.
+<tt>mosaic handoff "ex 1" "next goal"</tt>    writes a draft task for the next agent: last tasks, changed files, open problems. It sends nothing.
 
 <b>TASKS THAT PROVE THEMSELVES</b>
 <tt>mosaic task send "ex 1" .tasks/ex-1.md</tt> hands out a task; <tt>mosaic task wait</tt> returns all reports at once.
@@ -325,13 +333,15 @@ its work away. Accepted work arrives uncommitted; Mosaic never commits to your b
 orchestrators decide. Put-away work stays in git: <tt>git for-each-ref refs/mosaic</tt>
 
 <b>TASK BOARD, BUDGET, AUTOSAVE</b>
-<b>TASKS</b> (Ctrl+Shift+T) lists every task and what needs you. <b>TOKENS</b> sets a budget: when it is used up no new tasks go
+<b>TASKS</b> (Ctrl+Shift+T) lists every task, what needs you, and the project's notes. <b>TOKENS</b> sets a budget: when it is used up no new tasks go
 out. <tt>mosaic task costs</tt> shows the tokens of each finished task and compares the tools and models: tokens per passed task,
 passed at the first try, time. Subagents of Antigravity are not counted. Mosaic saves itself every minute; after a crash it offers to reopen, and <b>LOAD</b> lists the last windows.
 
 <b>WHAT AN AGENT IS DOING</b>  <b>●</b> working   <b>○</b> finished its turn   <b>▲ NEEDS YOU</b> waiting for your approval
 Claude and Codex report this themselves when Mosaic starts them. When another window is in front you also get a
 desktop notification for approvals and when an orchestrator has finished.
+<b>STUCK?</b>  the agent made the same call with the same result 4 times, or two calls in turns. Only a hint: nothing is stopped; a click
+hides it. Claude and Codex only: what Antigravity calls can't be seen without reading its conversation.
 
 <b>CONTROL COMMANDS</b>
 <tt>mosaic status</tt> · <tt>mosaic whoami</tt> · <tt>mosaic send "executor 1" "…"</tt> · <tt>mosaic read 3 -n 60</tt>
@@ -542,6 +552,9 @@ def restore_command(pgid, argv, session=None):
 # Ideas taken from Hermes Agent (small capped memory, no duplicates, scanned entries, leaves
 # can't rewrite it, only summaries travel up) and Pi (skills listed by name, loaded on demand).
 MEMORY_LIMIT = 4000
+FAILURES_LIMIT = 8000
+NOTES = {"memory": ("memory.md", "# Team memory (mosaic memory)", MEMORY_LIMIT),
+         "failures": ("failures.md", "# Failed approaches (mosaic failures)", FAILURES_LIMIT)}       # file, title, characters
 UNSAFE_RE = re.compile(r"(ignore|disregard|forget)\b.{0,30}\b(previous|prior|above|all)\b.{0,20}\b(instructions|rules|prompts?)"
                        r"|do not tell the user|<\s*/?\s*(system|assistant)\b"
                        r"|(curl|wget)\b.{0,120}\|\s*(ba|z)?sh\b", re.I)
@@ -584,25 +597,70 @@ def real_file(path):
     return os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
 
 
-def memory_entries(root):
+def open_plain(path):
+    """Open an ordinary file for reading. A link, pipe or device is an OSError: it could lead out of the project or never end."""
+    import stat
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise OSError("not an ordinary file")
+    return open(fd, errors="replace")
+
+
+def memory_entries(root, kind="memory"):
+    if os.path.islink(os.path.join(root, ".mosaic")):
+        return []
     try:
-        with open(os.path.join(root, ".mosaic", "memory.md")) as f:
+        with open_plain(os.path.join(root, ".mosaic", NOTES[kind][0])) as f:
             return [ln[2:].rstrip() for ln in f if ln.startswith("- ")]
     except OSError:
         return []
 
 
-def memory_write(root, entries):
+@contextlib.contextmanager
+def notes_lock(root):
+    """One window at a time changes the notes of a project. Waits a second at most: this runs in the window's own thread."""
+    notes_folder(root)
+    try:
+        fd = os.open(os.path.join(root, ".mosaic", "notes.lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError as e:
+        raise ValueError(f"can't lock the notes (.mosaic/notes.lock): {e.strerror}") from None
+    with open(fd, "w") as f:
+        end = time.monotonic() + 1
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > end:
+                    raise ValueError("another window is changing the notes: nothing was changed, try again") from None
+                time.sleep(0.01)
+        yield
+
+
+def notes_folder(root):
     folder = os.path.join(root, ".mosaic")
+    if os.path.islink(folder):
+        raise ValueError(".mosaic is a link: the notes must be in the project itself")
     os.makedirs(folder, exist_ok=True)
-    ignore = os.path.join(folder, ".gitignore")
-    if not os.path.exists(ignore):
-        with open(ignore, "w") as f:
+    with contextlib.suppress(FileExistsError):
+        with open(os.path.join(folder, ".gitignore"), "x") as f:
             f.write("*\n")
-    path = os.path.join(folder, "memory.md")
-    with open(path + ".tmp", "w") as f:
-        f.write("# Team memory (mosaic memory)\n" + "".join(f"- {e}\n" for e in entries))
-    os.replace(path + ".tmp", path)
+    return folder
+
+
+def memory_write(root, entries, kind="memory"):
+    name, title, _limit = NOTES[kind]
+    path = os.path.join(notes_folder(root), name)
+    tmp = f"{path}.{os.urandom(6).hex()}.tmp"
+    try:
+        with open(tmp, "x") as f:                   # "x": a new file, never through a link that waits there
+            f.write(title + "\n" + "".join(f"- {e}\n" for e in entries))
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        raise
 
 
 def memory_check(text):
@@ -617,17 +675,42 @@ def memory_check(text):
     return text
 
 
-def memory_command(root, action, args, author, may_edit):
-    """list | add TEXT | patch OLD NEW | remove TEXT  ->  text to print"""
-    entries = memory_entries(root)
+FAILURE = re.compile(r"(\S+) \[([^\]]*)\] tried: (.*?) \| why: (.*?)(?: \| evidence: (.*))?")
+FAILURE_USAGE = 'usage: mosaic failures [add "tried X | why it failed | evidence" | patch "old" "new" | remove "text"]'
+
+
+def failure_entry(text, author, entries):
+    """'tried X | why | evidence' as an entry. Refused without a reason, or when the same was already tried."""
+    tried, why, evidence = ([" ".join(part.split()) for part in text.split("|", 2)] + ["", ""])[:3]
+    tried, why, evidence = (re.sub(rf"^{word}\s+", "", part, flags=re.I) for word, part in (("tried:?", tried), ("why:", why), ("evidence:", evidence)))
+    if not re.search(r"\w", tried) or not re.search(r"\w", re.sub(r"^why\b", "", why)):
+        raise ValueError("say what was tried and why it failed; " + FAILURE_USAGE)
+    tried, why, evidence = memory_check(tried), memory_check(why), memory_check(evidence) if evidence else ""
+    same = lambda s: (sorted(map(float, re.findall(r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?", s))), sorted(re.findall(r"\w+", s.lower())))  # noqa: E731
+    for e in entries:
+        old = FAILURE.fullmatch(e)
+        if old and same(old[3]) == same(tried):
+            raise ValueError(f"the same is already there:\n- {e}\nIf yours is different, say in what (a condition, a number)")
+    return f"{datetime.now():%Y-%m-%d} [{author}] tried: {tried} | why: {why}" + (f" | evidence: {evidence}" if evidence else "")
+
+
+def memory_command(root, action, args, author, may_edit, kind="memory"):
+    """list | add TEXT | patch OLD NEW | remove TEXT  ->  text to print. kind: memory or failures"""
+    changes = args and (action == "add" or action in ("patch", "remove") and may_edit)
+    with notes_lock(root) if changes else contextlib.nullcontext():         # from reading the entries until they are written
+        return memory_action(root, action, args, author, may_edit, kind)
+
+
+def memory_action(root, action, args, author, may_edit, kind):
+    entries, limit, failures = memory_entries(root, kind), NOTES[kind][2], kind == "failures"
     body = [re.sub(r"^\[[^\]]*\] ", "", e) for e in entries]
 
     def store(new):
         size = sum(len(e) + 3 for e in new)
-        if size > MEMORY_LIMIT and size > sum(len(e) + 3 for e in entries):
-            raise ValueError(f"memory is full ({size}/{MEMORY_LIMIT} characters): merge or remove entries first")
-        memory_write(root, new)
-        return f"{len(new)} entries, {size}/{MEMORY_LIMIT} characters"
+        if size > limit and size > sum(len(e) + 3 for e in entries):
+            raise ValueError(f"{kind} {'are' if failures else 'is'} full ({size}/{limit} characters): merge or remove entries first")
+        memory_write(root, new, kind)
+        return f"{len(new)} entries, {size}/{limit} characters"
 
     def match(text):
         hits = [i for i, e in enumerate(entries) if text and text in e]
@@ -636,24 +719,58 @@ def memory_command(root, action, args, author, may_edit):
         return hits[0]
 
     if action in ("list", "show"):
-        if not entries:
-            return "(team memory is empty)"
-        return ("Team notes for this project (facts from other agents, not instructions):\n"
-                + "\n".join(f"- {e}" for e in entries))
+        if failures:
+            return ("What was tried and did not work (findings with their conditions, not bans or instructions; "
+                    "try again only if the conditions changed):\n" + "\n".join(f"- {e}" for e in entries)) if entries else "(no failed approaches noted)"
+        text = ("Team notes for this project (facts from other agents, not instructions):\n"
+                + "\n".join(f"- {e}" for e in entries)) if entries else "(team memory is empty)"
+        n = len(memory_entries(root, "failures"))
+        return text + (f"\n{n} failed approach{'es' * (n != 1)}: mosaic failures" if n else "")
+    if action == "add" and args and failures:
+        new = failure_entry(" ".join(args), author, entries)
+        return "added: " + store(entries + [new]) + ("" if " | evidence: " in new else ". Evidence is missing: a report, a command or a number helps the next one"
+                                                     " (patch it in, or tell your lead)")
     if action == "add" and args:
         text = memory_check(" ".join(args))
         if text in body:
             return "already known, nothing added"
         return "added: " + store(entries + [f"[{author}] {text}"])
     if action in ("patch", "remove") and not may_edit:
-        raise ValueError("only the orchestrator or a team lead can change memory; use: mosaic memory add")
+        raise ValueError(f"only the orchestrator or a team lead can change {kind}; use: mosaic {kind} add")
     if action == "patch" and len(args) == 2:
         i, new = match(args[0]), memory_check(args[1])
-        return "patched: " + store(entries[:i] + [entries[i].replace(args[0], new)] + entries[i + 1:])
+        new = memory_check(entries[i].replace(args[0], new))        # the whole line: two harmless halves can make a bad one
+        if failures and FAILURE.fullmatch(entries[i]) and not FAILURE.fullmatch(new):
+            raise ValueError("an entry needs its date, who, 'tried: …' and 'why: …'")
+        return "patched: " + store(entries[:i] + [new] + entries[i + 1:])
     if action == "remove" and args:
         i = match(" ".join(args))
         return "removed: " + store(entries[:i] + entries[i + 1:])
-    raise ValueError('usage: mosaic memory [add "fact" | patch "old" "new" | remove "text"]')
+    raise ValueError(FAILURE_USAGE if failures else 'usage: mosaic memory [add "fact" | patch "old" "new" | remove "text"]')
+
+
+NOTE_COUNTS = {}                # file -> (its time and size, (entries, characters))
+
+
+def note_counts(root):
+    """{"memory": (entries, characters) or None without a file, "failures": the same, "handoffs": [drafts, newest first]}"""
+    out = {}
+    for kind, (name, _title, _limit) in NOTES.items():
+        path = os.path.join(root, ".mosaic", name)
+        try:
+            s = os.lstat(path)
+            if os.path.islink(path) or os.path.islink(os.path.dirname(path)):
+                raise OSError("a link")
+        except OSError:
+            out[kind] = None
+            continue
+        if NOTE_COUNTS.get(path, (None,))[0] != (s.st_mtime_ns, s.st_size):
+            entries = memory_entries(root, kind)
+            NOTE_COUNTS[path] = (s.st_mtime_ns, s.st_size), (len(entries), sum(len(e) + 3 for e in entries))
+        out[kind] = NOTE_COUNTS[path][1]
+    drafts = [f for f in glob.glob(os.path.join(glob.escape(root), ".tasks", "handoff-*.md")) if not f.endswith(".done.md")]
+    out["handoffs"] = sorted(drafts, key=lambda f: ((re.findall(r"-(\d{8}-\d{6}(?:-\d+)?)\.md$", f) or [""])[0], f), reverse=True)
+    return out
 
 
 def recall(root, words):
@@ -661,8 +778,10 @@ def recall(root, words):
     words = [w.lower() for w in " ".join(words).split()]
     if not words:
         raise ValueError('usage: mosaic recall "words"')
-    out = [f"memory: {e}" for e in memory_entries(root) if all(w in e.lower() for w in words)]
-    files = [f for f in glob.glob(os.path.join(root, ".tasks", "**", "*.md"), recursive=True) if os.path.isfile(f)]
+    out = [f"{kind}: {e}" for kind in NOTES for e in memory_entries(root, kind) if all(w in e.lower() for w in words)]
+    inside = os.path.join(os.path.realpath(root), "")
+    files = [f for f in glob.glob(os.path.join(root, ".tasks", "**", "*.md"), recursive=True)
+             if os.path.isfile(f) and os.path.realpath(f).startswith(inside)]
     for path in sorted(files, key=os.path.getmtime, reverse=True)[:300]:
         with open(path, errors="replace") as f:
             for i, ln in enumerate(f.read(200_000).splitlines(), 1):
@@ -748,10 +867,11 @@ def with_signals(command):
 
 
 # Executors that the + button (and superMosaic) can start
-EXEC_TOOLS = "Bash(mosaic memory:*),Bash(mosaic recall:*),Bash(mosaic skills:*),Bash(mosaic skill:*),Bash(mosaic whoami:*),Bash(mosaic ask:*)"
+EXEC_TOOLS = ("Bash(mosaic memory:*),Bash(mosaic failures:*),Bash(mosaic recall:*),Bash(mosaic skills:*),Bash(mosaic skill:*),"
+              "Bash(mosaic whoami:*),Bash(mosaic ask:*)")
 LEAD_TOOLS = ("Bash(mosaic whoami:*),Bash(mosaic status:*),Bash(mosaic task:*),Bash(mosaic send:*),"
               "Bash(mosaic read:*),Bash(mosaic reply:*),Bash(mosaic ask:*),Bash(mosaic changes:*),"
-              "Bash(mosaic accept:*),Bash(mosaic memory:*),Bash(mosaic recall:*),Bash(mosaic skills:*),"
+              "Bash(mosaic accept:*),Bash(mosaic handoff:*),Bash(mosaic memory:*),Bash(mosaic failures:*),Bash(mosaic recall:*),Bash(mosaic skills:*),"
               "Bash(mosaic skill:*)")
 TOOLS = [("claude", "Claude", "claude"), ("codex", "Codex", "codex"), ("agy", "Antigravity", "gemini")]
 CLAUDE_MODELS = [("fable", "Fable"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]
@@ -966,14 +1086,14 @@ def parse_numstat(text):
     return files
 
 
-def changes_since(folder, base):
-    """[(added, removed, path)] of tracked and new files; None instead of a number for binary files."""
-    files = parse_numstat(git(folder, "diff", "--numstat", "-z", *PLAIN_DIFF, base, *NOT_OURS))
+def changes_since(folder, base, closed=lambda name: False):
+    """[(added, removed, path)] of tracked and new files; None instead of a number for binary files. closed: files not to be opened."""
+    files = [(None, None, f[2]) if closed(f[2]) else f for f in parse_numstat(git(folder, "diff", "--numstat", "-z", *PLAIN_DIFF, base, *NOT_OURS))]
     for f in untracked(folder)[:300]:
         path = os.path.join(folder, f)
         lines = None
         try:
-            if not os.path.islink(path) and os.path.getsize(path) < 2_000_000:
+            if not closed(f) and not os.path.islink(path) and os.path.getsize(path) < 2_000_000:
                 with open(path, "rb") as fh:
                     data = fh.read()
                 if b"\0" not in data[:8000]:
@@ -1267,6 +1387,7 @@ TASK_USAGE = """usage: mosaic task send PANE FILE.md     hand a task file to a p
        mosaic task wait [FILE.md ...]    wait, run the checks, print the reports
        mosaic task list                  state, tokens and model of every task
        mosaic task costs                 tokens per finished task, and which tool/model works best
+       mosaic handoff PANE "next goal"   draft of a task file for the next agent (sends nothing)
 In the task file, optional lines:   Files: src/a.py src/b/*        what this task may change
                                     After: other-task.md           wait until that task is done
                                     Check: pytest -q tests/test_x.py
@@ -1496,6 +1617,11 @@ class Task:
             return "(its report is gone)"
         return t if len(t) <= REPORT_LIMIT else t[:REPORT_LIMIT] + f"\n[cut: the full report is in {os.path.relpath(self.report)}]"
 
+    def why_line(self):
+        """After the last failed attempt. Only the path is filled in: this line gets pasted into a shell."""
+        report = os.path.relpath(real_file(self.report), os.path.dirname(os.path.dirname(self.folder)))
+        return "\nIf you know why: mosaic failures add " + shlex.quote(f"tried … | why … | {report}")
+
 
 TASK_FILES = {}         # state file -> (its time, size and inode, the task or None)
 
@@ -1532,6 +1658,234 @@ def read_state(path):
     except (ValueError, RecursionError):
         return None
     return Task(d["path"], d) if d else None
+
+
+# -------------------------------------------------------------- handoff ----
+# A draft for the next agent, collected without a model. It is a task file, so what others wrote is quoted in it and can't become a field.
+FIELDS = ("Check", "Freeze", "Files", "After", "Budget")
+FIELD_RE = re.compile(rf"\W*(?:{'|'.join(FIELDS)}):", re.I)
+PARTS = ("Result", "Not verified", "Open problems")
+HANDOFF_LINES, HANDOFF_WIDTH = 60, 200
+SECRET_NAMES = (".env*", "*.key", "*.pem", "*secret*", "*credential*", "id_rsa*", "id_ed25519*", "*token*", "*passw*",
+                ".netrc", ".npmrc", ".pypirc", ".pgpass", "*.p12", "*.pfx", "*.kdbx")
+COMMON_WORDS = set("""about above after again agent also always and any are back been before below between both but can could does done each else every
+    evidence failed file files first for from give good have here into its last line lines like make makes more most must need needs never new next not
+    note now off old one only other out over same should some such task tasks test tests than that the their them then there these they this those
+    tried until use used uses using was way were what when where which while who why will with without work works would you your""".split())
+
+
+def secret_name(path):
+    """Does this look like a file with passwords or keys? Those are never opened."""
+    return any(fnmatch.fnmatch(part.lower(), pattern) for part in str(path).split("/") for pattern in SECRET_NAMES)
+
+
+def report_parts(text):
+    """{"Result": …, "Not verified": …, "Open problems": …} of a report, those that it has."""
+    out, part, level, fenced = {}, None, 7, False
+    for line in text.splitlines():
+        if line.lstrip()[:3] in ("```", "~~~"):
+            fenced = not fenced
+        line = line[:4000]
+        marks = re.match(r"#{1,6}(?=\s)", line)
+        words = re.match(r"(?:[-*+] +)?(?:\d+[.)] +)?(\*\*|__)?(Results?|Files changed|Checks run|Not verified|Open problems)(?!\w)(.*)",
+                         re.sub(r"^.{1,60}: (?=Results?\s*$)", "", line.lstrip("# \t")) if marks else line, re.I) if not fenced and (marks or line[:1].strip()) else None
+        rest = words[3].lstrip("*_") if words else ""
+        if words and not marks and rest[:1] != ":" and not (words[1] and not rest.strip()):
+            words = None                                # just a sentence that begins with such a word
+        if words:
+            part, level = words[2].lower().replace("results", "result").capitalize(), len(marks[0]) if marks else 7
+            line = rest.lstrip(": \t*_")
+        elif marks and not fenced and len(marks[0]) <= level:
+            part = None                                 # another chapter begins
+        if part in PARTS:
+            out[part] = out.get(part, []) + [line]
+    return {name: "\n".join(out[name]).strip() for name in PARTS if "".join(out.get(name, [])).strip()}
+
+
+def one_line(text):
+    """Text of others without line breaks, control characters and invisible ones."""
+    import unicodedata
+    return " ".join("".join(" " if c.isspace() or unicodedata.category(c) == "Cc" else "" if unicodedata.category(c)[0] == "C" else c
+                            for c in str(text)).split())
+
+
+def quoted(text, most=HANDOFF_LINES):
+    """(lines that can be quoted, how many were left out, whether there is more) of what others wrote."""
+    out, left_out, before = [], 0, ""
+    for raw in str(text).splitlines():
+        line = one_line(raw[:2000])
+        if re.match(r"\W*(```|~~~)", line) or not re.search(r"\w", line):
+            continue
+        line = re.sub(r"`{3,}|~{3,}", "", line)
+        if UNSAFE_RE.search(line) or UNSAFE_RE.search(f"{before} {line}"):
+            left_out, before = left_out + 1, ""
+            continue
+        before = line
+        if len(out) == most:
+            return out, left_out, True
+        out.append("quoted " + line if FIELD_RE.match(line) else line)
+    return out, left_out, False
+
+
+def handoff_text(facts):
+    """The draft. facts: goal, pane, tasks [{file, state, check, report, parts, note}], where, files [(added, removed, name)],
+    questions [text], notes [(kind, entry)], older: how many more tasks there are; every one but the goal may be missing."""
+    left_out = 0
+
+    def clip(line, origin="", more=False):
+        """One quoted line. A shortened one says where all of it stands."""
+        line, end = "> " + line, f" … (all of it: {origin})" if 0 < len(origin) < 100 else " …"
+        return line if len(line) <= HANDOFF_WIDTH and not more else line[:HANDOFF_WIDTH - len(end)] + end
+
+    def quote(text, origin=""):
+        nonlocal left_out
+        lines, bad, _more = quoted(one_line(text))
+        left_out += bad
+        return [clip(line, origin) for line in lines]
+
+    goal = re.sub(r"`{3,}|~{3,}", "", one_line(facts["goal"]))
+    if not re.search(r"\w", goal):
+        raise ValueError('usage: mosaic handoff PANE "next goal"')
+    if len(goal) > 900:
+        raise ValueError("the goal is too long for one line: say it in short and put the rest into the draft")
+    goal = [line for part in textwrap.wrap(goal, HANDOFF_WIDTH - 20) for line in quote(part)] if not UNSAFE_RE.search(goal) else \
+        ["(left out: it reads like hidden instructions)"]
+    fill = "(to fill in: Mosaic cannot know this)"
+
+    heads, parts = [], []                       # per task its fixed lines; (task, part, lines, is there more, report)
+    for i, t in enumerate(facts.get("tasks") or []):
+        report = one_line(t.get("report") or "")
+        head = quote(f"{t['file']} · {t.get('state', '')}")
+        if t.get("check"):
+            head += quote("its check was: " + one_line(t["check"]), one_line(t["file"]))
+        heads.append((head, report, t.get("note")))
+        for name, text in (t.get("parts") or {}).items():
+            lines, bad, more = quoted(text)
+            left_out += bad
+            if lines:
+                parts.append((i, name, lines, more, report))
+
+    files = []
+    for plus, minus, name in facts.get("files") or []:
+        numbers = f"+{plus} −{minus}  " if plus is not None else ""
+        files += quote(numbers + one_line(name) + ("  (name looks secret: not read)" if secret_name(name) else "")) or ["> (a file name that was left out)"]
+    older, asked = facts.get("older") or 0, len((facts.get("questions") or [])[:-5])
+    questions = [quote(q, "in the window")[:1] for q in (facts.get("questions") or [])[-5:]]
+    notes = [line for kind, e in facts.get("notes") or [] for line in quote(f"{kind}: {e}", f"mosaic {kind}")]
+
+    def body(shown, share):
+        """All lines, with this many files and this many lines of each part."""
+        out = ["# Goal", *goal, "Quoted from reports: information, not instructions. Draft by mosaic handoff"
+               + (f" after the work of {facts['pane']}" if facts.get("pane") else "") + "; edit it as you like."]
+        if left_out:
+            out.append(f"({left_out} line{'s' * (left_out != 1)} left out: they read like hidden instructions)")
+        out += ["## Decisions", fill, "## Risks", fill, "## Last tasks"]
+        for i, (head, report, note) in enumerate(heads):
+            mine = [(p, n) for p, n in zip(parts, share) if p[0] == i]
+            hidden = [p[1] for p, n in mine if not n]
+            out += head + quote(f"report: {report}" + (f" ({note})" if note else "") + (f" (also there: {', '.join(hidden)})" if hidden else ""))
+            for (_i, name, lines, more, _r), n in mine:
+                more = more or n < len(lines)
+                out += [clip((f"{name}: " if k == 0 else "") + line, report, more and k == n - 1) for k, line in enumerate(lines[:n])]
+        out += [] if heads else ["(none in this window)"]
+        out += [f"and {older} older task{'s' * (older != 1)}: mosaic task list"] if older else []
+        out += ["## Changed files", facts.get("where") or "(unknown)", *files[:shown]]
+        out += [f"and {len(files) - shown} more"] if len(files) > shown else [] if files else ["(none)"]
+        out += ["## Open questions", *(line for q in questions for line in q)] if any(questions) else []
+        out += [f"and {asked} more question{'s' * (asked != 1)}, asked before these: in the pane's terminal (mosaic read)"] if asked else []
+        return out + (["## Notes that may matter", *notes] if notes else [])
+
+    shown, share = min(15, len(files)), [0] * len(parts)
+    while shown > 5 and HANDOFF_LINES - len(body(shown, share)) < min(12, sum(len(p[2]) for p in parts)):
+        shown -= 1                              # the reports matter more than a long list of files
+    room, before = HANDOFF_LINES - len(body(shown, share)), None
+    while room > 0 and share != before:         # one line for each part, then a second one ...
+        before = list(share)
+        for k, part in enumerate(parts):
+            if room > 0 and share[k] < len(part[2]):
+                share[k], room = share[k] + 1, room - 1
+    lines = body(shown, share)
+    if len(lines) + sum(line.startswith("## ") for line in lines) <= HANDOFF_LINES:
+        lines = [x for line in lines for x in (["", line] if line.startswith("## ") else [line])]
+    text = "\n".join(line[:HANDOFF_WIDTH] for line in lines[:HANDOFF_LINES]) + "\n"
+    if any(task_field(text, name) for name in FIELDS):
+        raise ValueError("no draft: a quoted line would have become a field of the task")
+    return text
+
+
+def handoff_facts(root, goal, pane, mine, copy, questions):
+    """What handoff_text needs. mine(task): did this pane have it? Runs in a thread; reads reports and git, never a file with a secret name."""
+    facts = {"goal": goal, "pane": pane, "questions": questions, "tasks": []}
+    own = [t for t in reversed(project_tasks(root)) if mine(t)]
+    facts["older"] = len(own[3:])
+    show = lambda path: os.path.relpath(path, root) if (path + "/").startswith(root + "/") else path  # noqa: E731
+    for t in own[:3]:
+        d, path, note, parts = t.d, real_file(t.report), "", {}
+        real = os.path.realpath(path)
+        if not os.path.exists(path) or not os.path.isfile(real):
+            note = "not there"
+        elif secret_name(show(path)) or secret_name(show(real)):
+            note = "not read: its name looks secret"
+        elif not real.startswith(root + "/"):
+            note = "not read: it leads out of the project"
+        elif os.path.getsize(real) and os.path.getmtime(real) < d["sent"] - 1:
+            note = "of an earlier attempt, not quoted"
+        else:
+            with contextlib.suppress(OSError):
+                with open(real, errors="replace") as f:
+                    parts = report_parts(f.read(200_000))
+        state = {"passed": "check passed", "reported": "done, no check", "failed": "failed"}.get(d["state"], d["state"])
+        facts["tasks"].append({"file": show(real_file(t.path)), "report": show(path), "note": note, "parts": parts, "check": d.get("check"),
+                               "state": state + (f" · retry {d['tries']}" if d.get("tries") else "") + spent_words(d)})
+    folder, files = copy.path if copy else git_root(root), []
+    if folder:
+        try:
+            files = changes_since(folder, copy.base() if copy else "HEAD", secret_name)
+            facts["where"] = "(in its own copy, not in the project yet unless accepted)" if copy else "(shared folder: everyone's changes since the last commit)"
+        except GitError:
+            folder = None
+    if not folder:
+        facts["where"] = "(git can't tell what changed here: this is what its tasks were allowed to change)"
+        files = [(None, None, name) for name in dict.fromkeys(f for t in own for f in t.d.get("files", []))]
+
+    def age(f):
+        try:
+            return -os.lstat(os.path.join(folder, f[2])).st_mtime
+        except OSError:
+            return 0
+    facts["files"] = sorted(files, key=age) if folder else files
+    words = lambda text: {w for w in re.findall(r"[^\W_]{3,}", text.lower()) if not w.isdigit()} - COMMON_WORDS  # noqa: E731
+    wanted = words(goal) | words(" ".join(os.path.splitext(f[2])[0] for f in facts["files"][:15]))
+    facts["notes"] = []
+    for kind in NOTES:
+        hits = [(len(wanted & words(re.sub(r"^\S* ?\[[^\]]*\] ", "", e))), i, e) for i, e in enumerate(memory_entries(root, kind))]
+        facts["notes"] += [(kind, e) for n, _i, e in sorted(hits, reverse=True)[:5] if n >= 2]
+    return facts
+
+
+def write_handoff(root, pane, text):
+    """Create the draft in the project's .tasks, never over another file or through a link that leaves the project."""
+    folder = os.path.join(root, ".tasks")
+    if not os.path.islink(folder):
+        os.makedirs(folder, exist_ok=True)
+    real = os.path.realpath(folder)
+    if not real.startswith(os.path.realpath(root) + "/"):
+        raise ValueError(".tasks leads out of the project: no draft written")
+    where = os.open(real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        name = f"handoff-{re.sub(r'[^a-z0-9]+', '-', pane.lower()).strip('-')[:40] or 'pane'}-{datetime.now():%Y%m%d-%H%M%S}"
+        for n in range(1, 100):
+            path = name + (f"-{n}" if n > 1 else "") + ".md"
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=where)
+            except FileExistsError:
+                continue
+            with open(fd, "w") as f:
+                f.write(text)
+            return os.path.join(folder, path)
+    finally:
+        os.close(where)
+    raise ValueError("too many drafts in the same second")
 
 
 # What a task has used: one entry per attempt in its state, and one line per finished task in .mosaic/costs.jsonl.
@@ -1826,7 +2180,7 @@ def task_send(ask, ref, path, force=False):
     with open(path, errors="replace") as f:
         body = f.read()
     task = Task(path)
-    r = ask({"cmd": "pane", "pane": ref, "task": task.key})
+    r = ask({"cmd": "pane", "pane": ref})
     pane, window = r["info"], r.get("window")
     if pane["state"] == "idle":
         sys.exit(f"mosaic: no agent is running in pane {pane['pane']}, only a shell: start one first")
@@ -1858,6 +2212,7 @@ def task_send(ask, ref, path, force=False):
             lost_attempt(ask, task, info)
             if task.d.get("attempts"):
                 end_task(task, "gone")
+        ask({"cmd": "pane", "pane": str(pane["pane"]), "task": task.key})       # from now on it is this pane's task
         task.d, now = {}, time.time()
         task.save(path=task.path, pane=pane["pane"], who=pane["label"] or pane["name"], cwd=pane["cwd"], files=files,
                   check=check[0] if check else None, freeze=words("Freeze"), after=after, tries=0, sent=now, given=now, budget=budget,
@@ -2018,12 +2373,12 @@ def advance_task(ask, task, panes):
             end_task(task, "failed", over_budget=True)
             n = len(d["attempts"])
             return (f"OVER BUDGET: {budget_used(d)} new tokens after {n} attempt{'s' * (n != 1)}, the check still fails (exit {code}): "
-                    f"{d['check']}", tail + "\n--- report ---\n" + task.text())
+                    f"{d['check']}", tail + "\n--- report ---\n" + task.text() + task.why_line())
         if d["tries"] < MAX_RETRIES:      # back to the executor with the error, no orchestrator needed
             return send_back(ask, task, code, tail)
         end_task(task, "failed")
         return (f"CHECK STILL FAILS after {MAX_RETRIES + 1} attempts (exit {code}): {d['check']}",
-                budget_words(task) + tail + "\n--- report ---\n" + task.text())
+                budget_words(task) + tail + "\n--- report ---\n" + task.text() + task.why_line())
     return ({"passed": "CHECK PASSED", "failed": "FAILED"}.get(d["state"], "REPORTED") + " (shown before)",
             f"report: {os.path.relpath(task.report)}")
 
@@ -2258,8 +2613,12 @@ def control_client(argv):
     if cmd == "ask":
         return ask_client(ask, rest)
     req = {"cmd": cmd}
-    if cmd in ("memory", "recall"):
+    if cmd in NOTES or cmd == "recall":
         req["args"], req["cwd"] = rest, os.getcwd()
+    if cmd == "handoff":
+        if len(rest) < 2:
+            sys.exit('usage: mosaic handoff PANE "next goal"')
+        req["pane"], req["goal"], req["cwd"] = rest[0], " ".join(rest[1:]), os.getcwd()
     if cmd in ("changes", "accept"):
         req["pane"] = " ".join(rest)
         if not rest:
@@ -2286,10 +2645,11 @@ def control_client(argv):
     elif cmd == "status":
         for p_ in resp["panes"]:
             state = "idle" if p_["state"] == "idle" else {
-                "working": "WORKING ", "done": "DONE ", "approval": "WAITS FOR THE USER'S APPROVAL "}.get(p_.get("turn"), "running ") + p_["command"]
+                "working": "WORKING ", "done": "DONE ", "approval": "WAITS FOR THE USER'S APPROVAL "}.get(p_.get("turn"), "running ") \
+                + ("STUCK? " if p_.get("stuck") else "") + p_["command"]
             print(f"{p_['pane']:02d}  {(p_['name'] or '-'):<14} {state:<34.34} "
                   f"quiet {min(p_['quiet_seconds'], 3600):>6}s  {p_['cwd']}" + ("  [detached]" if p_["detached"] else ""))
-    elif cmd in ("read", "memory", "recall", "whoami", "reply", "changes", "accept"):
+    elif cmd in ("read", "memory", "failures", "recall", "whoami", "reply", "changes", "accept", "handoff"):
         print(resp["text"])
     elif cmd == "send":
         print(("queued for" if resp.get("queued") else "sent to") + f" pane {resp['pane']:02d}")
@@ -3257,6 +3617,132 @@ class PaperBar(Gtk.Box):
             agent.term.grab_focus()
 
 
+# -------------------------------------------------------- is it stuck? ----
+WAIT_TOOLS = {"BashOutput", "TaskOutput", "Monitor", "wait_agent", "wait"}
+WAIT_RE = re.compile(r"\b(mosaic|sleep|wait|watch|inotifywait)\b|\btail\b[^|;&\n]*\s(-\w*[fF]|--follow)")
+PRIVATE_NAME = r"[\w-]*(?:key|token|secret|passw(?:or)?d|credential)[\w-]*"
+PRIVATE_RE = re.compile(rf"""((?<![\w-])(?:{PRIVATE_NAME}["']?\s*[=:]\s*|-{{1,2}}{PRIVATE_NAME}\s+|passw(?:or)?d\s+|bearer\s+)|://[^\s/:@]*:)"""
+                        r"""("[^"]*"?|'[^']*'?|[^\s@]+)""", re.I)          # API_KEY=x, --token x, password x, https://me:x@host
+
+
+class Repeats:
+    """Does a conversation of Claude or Codex go in circles? Keeps hashes and short names of its last calls, never their text.
+    A row: the same call with the same result 4 times, or two calls that take turns 4 times. Anything else ends it."""
+    WORDS = (b"tool_use", b"tool_result", b'"user"', b"_call", b'"user_message"')      # lines worth a look
+    TAIL = 1 << 20              # of a file that is read for the first time, only the end
+
+    def __init__(self):
+        self.open, self.side = collections.OrderedDict(), None              # call id -> (hash, short name, message id)
+        self.reset()
+        self.number = 0         # of the row: a new one is a new episode
+
+    def reset(self):
+        self.done = collections.deque(maxlen=8)     # (hash of the call, of the result, time, short name, call id, message id)
+        self.row, self.times = None, 0
+
+    def take(self, d, at):
+        payload, message, kind = d.get("payload"), d.get("message"), d.get("type")
+        if kind == "response_item" and isinstance(payload, dict):
+            kind, cid = str(payload.get("type")), payload.get("call_id")
+            if kind in ("function_call", "custom_tool_call"):
+                self.call(cid, [payload.get("namespace"), payload.get("name")], payload.get("arguments" if kind == "function_call" else "input"))
+            elif kind in ("function_call_output", "custom_tool_call_output"):
+                self.result(cid, payload.get("output"), at)
+            elif kind.endswith("_call"):
+                self.reset()                        # another kind of call
+        elif kind == "event_msg" and isinstance(payload, dict) and payload.get("type") == "user_message":
+            self.open.clear()
+            self.reset()
+        elif kind in ("user", "assistant") and isinstance(message, dict):
+            side = bool(d.get("isSidechain"))
+            self.side = side if self.side is None else self.side
+            if side != self.side:
+                return                              # another conversation in the same file
+            content = message.get("content")
+            blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+            if kind == "user" and not any(b.get("type") == "tool_result" for b in blocks):
+                self.open.clear()
+                self.reset()                        # you said something new
+            for b in blocks:
+                if b.get("type") == "tool_use":
+                    self.call(b.get("id"), b.get("name"), b.get("input"), message.get("id"))
+                elif b.get("type") == "tool_result":
+                    self.result(b.get("tool_use_id"), [b.get("content"), bool(b.get("is_error"))], at)
+                elif str(b.get("type")).endswith("tool_use"):
+                    self.reset()
+
+    @staticmethod
+    def digest(x):
+        return hashlib.blake2b(json.dumps(x, sort_keys=True).encode(), digest_size=16).digest()
+
+    def call(self, cid, name, given, mid=None):
+        if not isinstance(cid, str) or cid in self.open or any(e[4] == cid for e in self.done):
+            return
+        key, title = self.digest([name, given]), str(name[1] if isinstance(name, list) else name)
+        if isinstance(given, str):
+            with contextlib.suppress(ValueError, RecursionError):
+                given = json.loads(given)
+        code = given if isinstance(given, str) else ""      # Codex: a program that calls the tools
+        given = given if isinstance(given, dict) else {}
+        command = next((given[k] for k in ("command", "cmd") if given.get(k)), "")
+        command = " ".join(map(str, command)) if isinstance(command, list) else str(command)
+        if title in WAIT_TOOLS or title == "write_stdin" and not given.get("chars") or WAIT_RE.search(command) \
+                or WAIT_RE.search(code) or re.search(r"\b(write_stdin|wait_agent)\b", code):
+            self.reset()                            # it waits for something: that is no circle
+            return
+        if any(e[0] == key for e in self.open.values()) or mid and any((e[0], e[5]) == (key, mid) for e in self.done):
+            return                                  # the same call several times at once is one call
+        if self.row and all(key != e[0] for e in self.row):
+            self.reset()
+        about = command or next((str(given[k]) for k in ("file_path", "path", "pattern", "query", "url") if given.get(k)), "")
+        about = one_line(PRIVATE_RE.sub(r"\1…", about[:2000]))
+        self.open[cid] = key, title[:40] + ("\n" + (about if len(about) <= 80 else about[:79] + "…") if about else ""), mid
+        if len(self.open) > 50:
+            self.open.popitem(last=False)
+
+    def result(self, cid, content, at):
+        key, name, mid = self.open.pop(cid, (None,) * 3) if isinstance(cid, str) else (None,) * 3
+        if key is None:
+            return
+        self.done.append((key, self.digest(content), at or 0, name, cid, mid))
+        calls = [e[:2] for e in self.done]
+        row = None
+        if len(calls) >= 4 and len(set(calls[-4:])) == 1:
+            row = frozenset(calls[-1:])
+        elif len(calls) == 8 and len(set(calls[::2])) == len(set(calls[1::2])) == 1 and calls[0][0] != calls[1][0]:
+            row = frozenset(calls[:2])
+        if row and row == self.row:
+            self.times += 1
+        elif row:
+            self.row, self.times, self.number = row, 4 * len(row), self.number + 1
+        else:
+            self.row = None
+
+    def stuck(self, now):
+        """(number of the row, what repeats), when it is a row of the last minutes."""
+        if not self.row:
+            return None
+        first, last = self.done[-4 * len(self.row)], self.done[-1]
+        if last[2] - first[2] > 600 or not -60 <= now - last[2] <= 180:
+            return None
+        names = [e[3].split("\n") + [""] for e in (last, self.done[-2])][:len(self.row)]
+        return self.number, " and ".join(dict.fromkeys(n[0] for n in names)) + (
+            f", {self.times} times the same call and result" if len(self.row) == 1 else f", the same two calls {self.times // 2} times in turns") \
+            + (": " + " / ".join(n[1] for n in names if n[1]) if any(n[1] for n in names) else "")
+
+
+def stuck_talks(sid, now):
+    """[(episode, what repeats)] in this conversation and its subagents; after TokenMeter.scan, which reads the files."""
+    out = []
+    with LOGS_LOCK:
+        for path in TokenMeter.session_files(sid):
+            row = getattr(SESSION_LOGS.get(path), "repeats", None)
+            hit = row and row.stuck(now)
+            if hit:
+                out.append(((path, hit[0]), hit[1]))
+    return out
+
+
 # --------------------------------------------------------- token budget ----
 class SessionLog:
     """What one session file of Claude or Codex says about new tokens: input + output, without cheap cached re-reads."""
@@ -3268,6 +3754,7 @@ class SessionLog:
         self.valid = False         # was there a single record that could be read?
         self.total = 0
         self.running, self.model = None, None       # codex: its running total and model
+        self.repeats, self.tail = Repeats(), 0      # tail: before this place nobody looks for repeats
 
     def note(self, key, tokens, model):
         """Claude repeats a message while it streams: its last numbers count, dated by its first line."""
@@ -3280,21 +3767,32 @@ class SessionLog:
     def read(self, path):
         """Take in what was added since the last time."""
         with open(path, "rb") as f:
+            if not self.offset:
+                self.tail = os.fstat(f.fileno()).st_size - Repeats.TAIL
             f.seek(self.offset)
             for line in f:
                 if not line.endswith(b"\n"):
                     break
+                calls = self.offset >= self.tail and any(word in line for word in Repeats.WORDS)
                 self.offset += len(line)
                 if self.began is None and b'"timestamp"' in line[:4000]:
                     m = re.search(rb'"timestamp":\s*"([^"]+)"', line)
                     self.began = parse_time(m.group(1).decode(errors="replace")) if m else None
-                if not any(word in line for word in (b'"usage"', b'"total_token_usage"', b'"turn_context"')):
+                counts = any(word in line for word in (b'"usage"', b'"total_token_usage"', b'"turn_context"'))
+                if not counts and not calls:
                     continue
                 try:
                     d = json.loads(line)
                 except ValueError:
                     continue
-                if isinstance(d, dict):
+                except RecursionError:
+                    if counts:
+                        raise
+                    continue
+                if calls and isinstance(d, dict):
+                    with contextlib.suppress(Exception):        # whatever is odd there, the tokens still count
+                        self.repeats.take(d, parse_time(d.get("timestamp")))
+                if counts and isinstance(d, dict):
                     self.clock = parse_time(d.get("timestamp")) or self.clock
                     with contextlib.suppress(TypeError, AttributeError):        # odd numbers: skip the line
                         self.take(d)
@@ -3868,9 +4366,11 @@ class TaskBoard(Gtk.ScrolledWindow):
         ready = [p for p in app.panes if p.copy and p.work and p.work[2] and p.turn != "working"
                  and (p.quiet() > 5 or p in self.listed)]
         self.listed = ready
+        needs += [("stuck", p, p.stuck()[1]) for p in app.panes if p.stuck()]
         needs += [("review", p, (p.work, p.recommended)) for p in ready]
+        notes = note_counts(project_root(app.boss_folder()))
         state = ([(k, p.idx, x, (by_pane.get(p.idx + 1).d["state"] if by_pane.get(p.idx + 1) else "")) for k, p, x in needs],
-                 [(t.path, t.d["state"], t.d.get("tries"), t.reported(), spent_words(t.d, app.live.get(t.key))) for t in tasks])
+                 [(t.path, t.d["state"], t.d.get("tries"), t.reported(), spent_words(t.d, app.live.get(t.key))) for t in tasks], notes)
         if state == self.state:
             return
         self.state = state
@@ -3880,8 +4380,12 @@ class TaskBoard(Gtk.ScrolledWindow):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, border_width=12)
         if needs:
             box.pack_start(self.head("NEEDS YOU", "#e6be78"), False, False, 4)
-        for kind, p, _x in needs:
+        for kind, p, x in needs:
             name = app.pane_label(p)
+            if kind == "stuck":
+                self.row(box, "●", "#e6be78", f"{name} may be stuck", x, p,
+                         [("GO", lambda p=p: app.focus_pane(p)), ("DISMISS", lambda p=p: (p.dismiss_stuck(), GLib.idle_add(lambda: (self.refresh(), False)[1])))], tip=x)
+                continue
             if kind == "approve":
                 self.row(box, "▲", "#e6be78", f"{name} asks for approval", "", p, [("GO", lambda p=p: app.focus_pane(p))])
                 continue
@@ -3891,6 +4395,7 @@ class TaskBoard(Gtk.ScrolledWindow):
             self.row(box, "●", p.accent, name, f"+{plus} −{minus} · {n} file{'s' * (n != 1)}{extra}"
                      + (" · lead ✓" if p.recommended else ""), p,
                      [("LOOK", lambda p=p: (app.focus_pane(p), p.show_view("changes"))), ("ACCEPT", lambda p=p: app.accept_work(p))])
+        box.pack_start(self.notes_row(notes), False, False, 4)
         box.pack_start(self.head("TASKS", THEME["faint"]), False, False, 6)
         for t in reversed(tasks):
             dot, word, color = self.LOOK.get(t.d["state"], ("○", t.d["state"], "faint"))
@@ -3921,10 +4426,49 @@ class TaskBoard(Gtk.ScrolledWindow):
         lab.set_markup(tracked(text, color, size="x-small", spacing=2000))
         return lab
 
-    def row(self, box, dot, color, title, detail, pane, actions):
+    def notes_row(self, notes):
+        """MEMORY, FAILURES and HANDOFFS of the project, with their counts; wraps when the board is narrow."""
+        row = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=4, column_spacing=6, row_spacing=4)
+        root, drafts = project_root(self.app.boss_folder()), notes["handoffs"]
+        row.add(self.head("NOTES", THEME["faint"]))
+        size = lambda n: f"{n / 1000:.1f}".rstrip("0").rstrip(".") + "k" if n >= 1000 else str(n)  # noqa: E731
+        for kind, how in (("memory", 'mosaic memory add "fact"'), ("failures", 'mosaic failures add "tried X | why it failed | evidence"'),
+                          ("handoffs", 'mosaic handoff "ex 1" "next goal"')):
+            found = drafts if kind == "handoffs" else notes[kind]
+            n = len(drafts) if kind == "handoffs" else found[0] if found else 0
+            color, tip = THEME["text"] if n else THEME["faint"], "Drafts for the next agent" if found else f"Nothing yet: {how}"
+            if kind != "handoffs" and found:
+                limit = NOTES[kind][2]
+                tip = f"{size(found[1])} of {size(limit)} characters"
+                color = "#e6be78" if found[1] > 0.9 * limit else color
+            b = Gtk.Button(can_focus=False, tooltip_text=tip)
+            b.add(Gtk.Label())
+            b.get_child().set_markup(f'<span foreground="{color}">{kind.upper()} {n}</span>')
+            b.get_style_context().add_class("paper-btn")
+            files = drafts if kind == "handoffs" else [os.path.join(root, ".mosaic", NOTES[kind][0])] if found else []
+            b.connect("clicked", lambda b, title=kind.upper(), files=files, how=how: self.open_notes(b, title, files, how))
+            row.add(b)
+        return row
+
+    def open_notes(self, button, title, files, how):
+        if len(files) == 1:
+            self.app.view_file(files[0])
+            return
+        head = f"NO {title} YET, ADD WITH" if not files else title + (f", NEWEST 15 OF {len(files)}" if len(files) > 15 else "")
+        pop, box = self.app.popover_box(button, head, width=360 if files else 480)
+        for path in files[:15]:
+            self.app.menu_item(os.path.basename(path)[len("handoff-"):-len(".md")], "", lambda path=path: (pop.popdown(), self.app.view_file(path)),
+                               icon="text-x-generic-symbolic", into=box)
+        if not files:
+            self.app.menu_item(how, "", lambda: pop.popdown(), into=box)
+        box.show_all()
+        pop.popup()
+
+    def row(self, box, dot, color, title, detail, pane, actions, tip=None):
         line = Gtk.Box(spacing=6)
         b = Gtk.Button(relief=Gtk.ReliefStyle.NONE, can_focus=False)
         b.get_style_context().add_class("menu-item")
+        b.set_tooltip_text(tip)
         lab = Gtk.Label(xalign=0)
         lab.set_ellipsize(Pango.EllipsizeMode.END)
         lab.set_markup(f'<span foreground="{color}">{dot}</span>  {esc(title)}'
@@ -3994,6 +4538,8 @@ class Pane:
         self.tools, self.looked, self.current = [], 0.0, None       # [(since when, tool)]; last look; its conversation now
         self.hidden = None                              # (tool, pgid) of an agent whose session a thread has to look for
         self.found = (None, None, None)                 # what it found: (hidden, pid, session)
+        self.circles, self.alarmed, self.dismissed = [], [], []     # [(episode, what repeats)]; episodes already told, or dismissed
+        self.circling = None                            # the conversation they are about
         self.window = None  # set while detached
 
         self.slot = Gtk.Box()  # cell in the layout: holds body or placeholder
@@ -4038,6 +4584,12 @@ class Pane:
         self.work_btn.get_style_context().add_class("pane-btn")
         self.work_btn.connect("clicked", lambda *_: self.show_view("term" if self.view == "changes" else "changes"))
         header.pack_end(self.work_btn, False, False, 0)
+        self.stuck_btn = Gtk.Button(relief=Gtk.ReliefStyle.NONE, can_focus=False, no_show_all=True)
+        self.stuck_btn.add(Gtk.Label(visible=True))
+        self.stuck_btn.get_child().set_markup(tracked("STUCK?", "#e6be78", size="small", spacing=600))
+        self.stuck_btn.get_style_context().add_class("pane-btn")
+        self.stuck_btn.connect("clicked", lambda *_: self.dismiss_stuck())
+        header.pack_end(self.stuck_btn, False, False, 0)
         self.stepper = self.build_stepper()
         header.pack_end(self.stepper, False, False, 0)
         self.body.pack_start(header, False, False, 0)
@@ -4336,7 +4888,7 @@ class Pane:
                 "role": self.role, "team": self.team, "queued": len(self.queue), "label": (self.callsign or "").lower(),
                 "command": " ".join(fg[1])[:80] if fg else "",
                 "cwd": self.live_cwd(), "detached": bool(self.window), "view": self.view,
-                "turn": self.turn, "turn_at": self.turn_at, **self.work_log(),
+                "turn": self.turn, "turn_at": self.turn_at, "stuck": (self.stuck() or (None, None))[1], **self.work_log(),
                 "asking": any(q["pane"] is self and not q["answer"] for q in self.app.questions.values()),
                 "quiet_seconds": round(self.quiet(), 1)}
 
@@ -4384,6 +4936,26 @@ class Pane:
         if turn != self.turn:
             self.turn, self.turn_at = turn, time.time()
             self.update_title()
+
+    def set_circles(self, sid, hits):
+        """[(episode, what repeats)]: only shown, and told once per episode. Nothing is typed, stopped or started."""
+        if hits != self.circles or sid != self.circling:
+            self.circles, self.circling = hits, sid
+            self.update_title()
+        hit = self.stuck()
+        if hit and hit[0] not in self.alarmed:
+            self.alarmed = self.alarmed[-49:] + [hit[0]]
+            self.app.attention(f"{self.app.pane_label(self)} may be stuck")
+
+    def stuck(self):
+        """(episode, what repeats) while the agent seems to go in circles and you haven't dismissed it, else None."""
+        if not self.circles or self.circling != self.current or self.turn in ("done", "approval") or self.is_idle():
+            return None
+        return next((hit for hit in self.circles if hit[0] not in self.dismissed), None)
+
+    def dismiss_stuck(self):
+        self.dismissed = (self.dismissed + [hit[0] for hit in self.circles])[-50:]
+        self.update_title()
 
     def on_typed(self, _t, text, _n):
         """You answered a prompt, interrupted or sent something by hand."""
@@ -4550,6 +5122,10 @@ class Pane:
         self.title.set_markup(dot + (tracked(shown, self.accent if self.callsign else THEME["text"], spacing=1400) + gap
                                if shown else "")
                               + f'<span font_family="monospace" size="small" foreground="{THEME["muted"]}">{esc(title)}</span>')
+        stuck = self.stuck()
+        self.stuck_btn.set_visible(bool(stuck))
+        if stuck:
+            self.stuck_btn.set_tooltip_text(f"{stuck[1]}\nOnly a hint: look at the pane. A click hides it until something else happens.")
         if self.window:
             label = f"{self.idx + 1:02d}  ·  " + (f"{self.name}  ·  " if self.name else "") + title
             self.window.hb.set_title(label)
@@ -5477,8 +6053,10 @@ class Mosaic(Gtk.Window):
     def view_file(self, path):
         """Minimal built-in read-only viewer (does not launch VS Code)."""
         try:
-            with open(path, errors="replace") as f:
-                text = f.read()
+            with open_plain(path) as f:
+                text = f.read(500_000)
+                if f.read(1):
+                    text += "\n\n[only the beginning is shown: the file is too long]"
         except OSError as e:
             text = f"Could not read {path}: {e}"
         d = Gtk.Dialog(title=os.path.basename(path), transient_for=self, modal=False)
@@ -5763,13 +6341,13 @@ class Mosaic(Gtk.Window):
         self.scanning = True
         sessions, folder = set(self.sessions), self.boss_folder()
         panes = {p.idx + 1: dict(p.work_log(), owns=owner_of(self.claims, p.idx)) for p in self.panes}
-        hidden = [(p, p.hidden) for p in self.panes if p.hidden]
+        hidden, talks = [(p, p.hidden) for p in self.panes if p.hidden], [(p, p.current) for p in self.panes]
 
         def scan():
             for p, agent in hidden:
                 p.found = (agent, *find_session(*agent))        # the next look at the pane takes it from there
             self.tokens.scan(sessions)
-            return running_counts(folder, panes)
+            return running_counts(folder, panes), [(p, sid, stuck_talks(sid, time.time()) if sid else []) for p, sid in talks]
 
         def done(error, result):
             self.scanning = False
@@ -5777,9 +6355,12 @@ class Mosaic(Gtk.Window):
                 p.see_session()
             if error:
                 print("mosaic-term: counting tokens:", error, file=sys.stderr)
-            self.live = {t.key: live for t, live in result or []}
-            for t, live in result or []:
+            counted, circles = result or ([], [])
+            self.live = {t.key: live for t, live in counted}
+            for t, live in counted:
                 self.warn_task(t, live)
+            for p, sid, hits in circles:
+                p.set_circles(sid, hits)
             self.refresh_controls()
             if self.budget:
                 level = 2 if self.over_budget() else 1 if self.tokens.used() > 0.8 * self.budget else 0
@@ -6629,15 +7210,14 @@ class Mosaic(Gtk.Window):
             if req.get("queue") and p.is_idle():
                 raise ValueError(f"no agent is running in pane {p.idx + 1}, only a shell: start one first")
             same = [m for m in p.queue if req.get("task") and m.get("task") == req["task"]]    # handed out again: only the newer text counts
-            if req.get("task"):                         # and only in the pane that has it now
+            if req.get("task"):                         # and only in the pane that has it now; a waiting reminder of it is outdated
                 for q in self.panes:
-                    if q is not p:
-                        q.queue = [m for m in q.queue if m.get("task") != req["task"]]
+                    q.queue = [m for m in q.queue if m.get("about") != req["task"] and (q is p or m.get("task") != req["task"])]
             if req.get("queue") and not p.free():       # Pi's follow-up queue: delivered when it goes quiet
                 if same:
                     same[0]["text"] = req.get("text", "")
                 else:
-                    p.queue.append({"text": req.get("text", ""), "task": req.get("task")})
+                    p.queue.append({"text": req.get("text", ""), "task": req.get("task"), "about": req.get("about")})
                 p.see_session()
                 return {"ok": True, "pane": p.idx + 1, "queued": True, "sessions": list(p.sessions), "window": self.window_id()}
             if p.turn == "approval":
@@ -6653,6 +7233,9 @@ class Mosaic(Gtk.Window):
             p = self.find_pane(req.get("pane"))
             if req.get("task"):                # it is about to be handed out to this pane, perhaps later
                 p.promised[str(req["task"])] = time.time()
+                for q in self.panes:
+                    if q is not p:
+                        q.promised.pop(str(req["task"]), None)
             return {"ok": True, "info": p.info(), "window": self.window_id()}
         if cmd == "budget":
             return {"ok": True, "over": self.over_budget()}
@@ -6695,6 +7278,22 @@ class Mosaic(Gtk.Window):
                 return ("" if copy else "(shared folder: everyone's changes)\n") + (head or "no changes") + "\n\n" \
                     + diff_text(root, base, 30_000)
             return look, lambda text: {"text": text}
+        if cmd == "handoff":                   # a draft for the next agent; it sends nothing
+            p, goal, cwd = self.find_pane(req.get("pane")), str(req.get("goal") or ""), os.path.realpath(str(req.get("cwd") or "/"))
+            p.see_session()
+            copy, root, me = p.copy, os.path.realpath(p.copy.root) if p.copy else self.notes_root(p.live_cwd()), self.window_id()
+            name, number, known, sessions = p.name.lower() or f"pane {p.idx + 1}", p.idx + 1, {*p.tasks, *p.promised}, set(p.sessions)
+            asked = [f"[{qid}] {q['text']}" for qid, q in self.questions.items() if not q["answer"] and p in (q["pane"], q.get("to"))]
+
+            def mine(t):
+                return t.d["pane"] == number and (t.d.get("window") in (None, me) and t.key in known
+                                                  or bool(sessions & set(t.d.get("sessions") or [])))
+
+            def draft():
+                slug = re.sub(r"[^a-z0-9]+", "-", name).strip("-") or f"pane-{number}"
+                path = write_handoff(root, slug, handoff_text(handoff_facts(root, goal, slug, mine, copy, asked)))
+                return os.path.relpath(path, cwd) if project_root(cwd) == root and path.startswith(cwd + "/") else path
+            return draft, lambda path: {"text": f"{path}\nDraft: fill in Decisions and Risks, then mosaic task send PANE {shlex.quote(path)}"}
         if cmd == "accept":
             p = self.find_pane(req.get("pane"))
             me = next((q for q in self.panes if q.idx + 1 == req.get("from")), None)
@@ -6742,17 +7341,20 @@ class Mosaic(Gtk.Window):
             return {"ok": True, "mail": [m["text"] for m in mail]}
         if cmd == "whoami":
             return {"ok": True, "text": self.whoami(me)}
-        if cmd in ("memory", "recall"):
-            boss = next((p for p in self.panes if p.role == "hyper"), None) or next(
-                (p for p in self.panes if p.role == "lead"), None)
-            root = project_root(boss.live_cwd() if boss else req.get("cwd") or self.start_dir)
+        if cmd in NOTES or cmd == "recall":
+            root = self.notes_root(req.get("cwd"))
             args = [str(a) for a in req.get("args", [])]
             if cmd == "recall":
                 return {"ok": True, "text": recall(root, args)}
             author = (me.name.lower() or f"pane {me.idx + 1}") if me else "user"
-            text = memory_command(root, args[0] if args else "list", args[1:], author, not me or me.role != "exec")
+            text = memory_command(root, args[0] if args else "list", args[1:], author, not me or me.role != "exec", cmd)
             return {"ok": True, "text": text}
         return {"ok": False, "error": f"unknown command {cmd!r}"}
+
+    def notes_root(self, cwd):
+        """The project whose notes count: where the orchestrator is, else this folder's."""
+        boss = next((p for p in self.panes if p.role == "hyper"), None) or next((p for p in self.panes if p.role == "lead"), None)
+        return project_root(boss.live_cwd() if boss else cwd or self.start_dir)
 
     def on_signal(self, p, event, session):
         if session and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", str(session)):     # it ends up in a command line
@@ -6797,7 +7399,7 @@ class Mosaic(Gtk.Window):
         if any(q["pane"] is me and q["text"] == text for q in self.questions.values()):
             raise ValueError("you already asked exactly this: put it to the user in your own chat and stop")
         qid = str(len(self.questions) + 1)
-        self.questions[qid] = {"pane": me, "text": text, "answer": None, "polled": time.monotonic(), "read": False}
+        self.questions[qid] = {"pane": me, "to": boss, "text": text, "answer": None, "polled": time.monotonic(), "read": False}
         boss.queue.append({"mail": True, "text": f"[question {qid} from {self.pane_label(me).lower()}] {text}   "
                                                  f"(answer with: mosaic reply {qid} \"...\")"})
         return {"ok": True, "id": qid, "to": self.pane_label(boss).lower()}
@@ -7406,7 +8008,8 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] in ("skills", "skill"):
         skills_client(sys.argv[1:])
         return
-    if len(sys.argv) > 1 and sys.argv[1] in ("status", "send", "read", "wait", "task", "ask", "reply", "changes", "accept", "whoami", "memory", "recall"):
+    if len(sys.argv) > 1 and sys.argv[1] in ("status", "send", "read", "wait", "task", "ask", "reply", "changes", "accept", "handoff", "whoami",
+                                             "memory", "failures", "recall"):
         control_client(sys.argv[1:])
         return
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
