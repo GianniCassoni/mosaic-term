@@ -38,12 +38,13 @@ jobs:
       - name: Run unit tests
         run: |
           if [ -d tests ]; then
-            xvfb-run -a python3 -m unittest discover -s tests -v
+            bash .github/scripts/run-tests.sh python3 xvfb-run -a
           else
             echo "::notice::No tests/ directory found; skipping unit tests."
           fi
 
       - name: Test installer in temporary HOME (fresh + no-overwrite)
+        if: ${{ !cancelled() }}
         run: |
           TMPHOME="$(mktemp -d)"
           trap 'rm -rf "$TMPHOME"' EXIT
@@ -61,6 +62,7 @@ jobs:
           grep -qx '# keep-me' "$TMPHOME/.config/mosaic-term/executor.md"
 
       - name: Headless GTK/VTE import and startup smoke test
+        if: ${{ !cancelled() }}
         run: |
           python3 - <<'PY'
           import gi
@@ -132,12 +134,13 @@ jobs:
           export GI_TYPELIB_PATH="$BREW_PREFIX/lib/girepository-1.0${GI_TYPELIB_PATH:+:$GI_TYPELIB_PATH}"
           export DYLD_LIBRARY_PATH="$BREW_PREFIX/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
           if [ -d tests ]; then
-            "$BREW_PREFIX/bin/python3" -m unittest discover -s tests -v
+            bash .github/scripts/run-tests.sh "$BREW_PREFIX/bin/python3"
           else
             echo "::notice::No tests/ directory found; skipping unit tests."
           fi
 
       - name: Test macOS installer in temporary HOME (fresh + no-overwrite)
+        if: ${{ !cancelled() }}
         run: |
           BREW_PREFIX="$(brew --prefix)"
           export PATH="$BREW_PREFIX/bin:$PATH"
@@ -157,6 +160,7 @@ jobs:
           grep -qx '# keep-me' "$TMPHOME/.config/mosaic-term/executor.md"
 
       - name: CLI help and brief startup check
+        if: ${{ !cancelled() }}
         run: |
           BREW_PREFIX="$(brew --prefix)"
           export GI_TYPELIB_PATH="$BREW_PREFIX/lib/girepository-1.0${GI_TYPELIB_PATH:+:$GI_TYPELIB_PATH}"
