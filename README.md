@@ -144,6 +144,13 @@ User configuration lives in `~/.config/mosaic-term/`: role prompts (`hyper.md`, 
 - **Not a sandbox**: all panes run as your user and share one local control socket. Roles organize cooperating agents; they do not contain a malicious one.
 - **Local state stays out of git**: `.gitignore` excludes `sessions/`, `allowed-checks.json`, `claude-hooks.json`, `.tasks/`, `.mosaic/`, backups, and `.env`/key files.
 
+## macOS and Windows (experimental)
+
+Neither has been tried on a real machine yet. Reports are welcome.
+
+- **macOS:** `./install-macos.sh` checks for the Homebrew packages (`gtk+3`, `vte3`, `pygobject3`) and PyYAML, tells you what is missing, and installs without overwriting your configuration. The app itself is not fully ported yet, and the Blackboard's live view is Linux-only.
+- **Windows 11:** Mosaic runs inside WSL 2 (Ubuntu). `.\install-windows.ps1` in PowerShell checks WSL, runs the Linux installer inside it and adds a Start menu shortcut. Keep projects in the Linux file system and install your agents inside WSL.
+
 ## Updating from an older version
 
 - Checks you saved earlier with **Always allow** become active: they run without asking in their project. Look at the list behind the `AUTO-ALLOW` button after the update and remove what you no longer want.
