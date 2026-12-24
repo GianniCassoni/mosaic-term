@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+from unittest import mock
 
 from helpers import PROGRAM, PaneCase, ProjectCase, git, mosaic
 
@@ -321,7 +322,9 @@ for line in sys.stdin:
             release()
 
     def test_a_lock_that_is_held(self):
-        self.clock.stop()                                       # here the waiting itself is tested, in real time
+        patch = mock.patch.object(mosaic, "time", time)         # here the waiting itself is tested, in real time
+        patch.start()
+        self.addCleanup(patch.stop)
         for (kind, entry), actions in zip(self.KINDS, ((("remove", "the first"),), (("add", self.KINDS[1][1].format("another", 1)),
                                                                                     ("patch", "too slow", "too large")))):
             with self.subTest(kind):
