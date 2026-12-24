@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import re
+import subprocess
 import threading
 import unittest
 import uuid
@@ -582,13 +583,20 @@ class Freeze(PaneCase):
                     looked.append(threading.current_thread() is threading.main_thread())
                 return found[name](path)
             return look
-        with mock.patch.multiple(os, listdir=spy("listdir"), scandir=spy("scandir")):
+        slow, run = [], subprocess.run
+
+        def ask_the_system(*args, **options):                   # on a Mac, where lsof takes up to seconds
+            if "lsof" in str((*args, options.get("args"))):
+                slow.append(threading.current_thread() is threading.main_thread())
+            return run(*args, **options)
+        with mock.patch.multiple(os, listdir=spy("listdir"), scandir=spy("scandir")), mock.patch.object(subprocess, "run", ask_the_system):
             self.send(1, "a")
             for _ in range(3):
                 self.later(10)
             self.ask({"cmd": "status"})
             self.ask({"cmd": "usage", "pane": "1", "start": self.clock.now - 10, "end": self.clock.now, "sessions": [str(uuid.uuid4())]})
         self.assertEqual(looked.count(True), 0, "times that the window's thread read all of /proc")
+        self.assertEqual(slow.count(True), 0, "times that the window's thread waited for lsof")
 
 
 if __name__ == "__main__":

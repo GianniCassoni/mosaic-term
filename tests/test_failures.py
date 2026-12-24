@@ -1,14 +1,17 @@
 """`mosaic failures`: what was tried and why it did not work. A finding with its reason, kept apart from the memory."""
 import contextlib
 import fcntl
+import json
 import os
 import re
 import shlex
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 
-from helpers import PaneCase, ProjectCase, git, mosaic
+from helpers import PROGRAM, PaneCase, ProjectCase, git, mosaic
 
 ENTRY = "explicit Euler with dt=0.1 | the energy grows without limit | .tasks/oscillator.done.md"
 
@@ -269,27 +272,30 @@ class TwoWindows(FailuresCase):
         with open(os.path.join(self.root, ".mosaic", kind + ".md")) as f:
             return f.read()
 
+    OTHER = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from helpers import mosaic
+print("ready", flush=True)
+for line in sys.stdin:
+    root, kind, entry = json.loads(line)
+    print(sum("added" in mosaic.memory_command(root, "add", [entry.format(sys.argv[2], n)], sys.argv[2], True, kind) for n in range(20)), flush=True)
+"""
+
     def test_nothing_is_lost(self):
+        children = []
+        for name in ("window a", "window b"):                   # programs of their own, not forks: those are not safe with GTK on a Mac
+            children.append(subprocess.Popen([sys.executable, "-c", self.OTHER, os.path.dirname(os.path.abspath(__file__)), name],
+                                             env=dict(os.environ, MOSAIC_PROGRAM=PROGRAM), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True))
+            self.addCleanup(children[-1].communicate)           # the end of its input ends it
+        self.assertEqual([child.stdout.readline() for child in children], ["ready\n"] * 2)
         for kind, entry in self.KINDS:
             with self.subTest(kind):
                 self.ask_as(None, kind, "add", entry.format("the first", 0))
-                ready, go = os.pipe()
-                children = []
-                for name in ("window a", "window b"):
-                    child = os.fork()
-                    if not child:                               # never back into the test from here
-                        try:
-                            os.close(go)
-                            os.read(ready, 1)                   # until both are there
-                            mosaic.time = time                  # they wait for each other in real time
-                            answers = [self.ask_as(None, kind, "add", entry.format(name, n)) for n in range(20)]
-                            os._exit(sum("added" not in a for a in answers))
-                        finally:
-                            os._exit(99)
-                    children.append(child)
-                os.close(ready)
-                os.close(go)
-                self.assertEqual([os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) for child in children], [0, 0])
+                for child in children:
+                    child.stdin.write(json.dumps([self.root, kind, entry]) + "\n")
+                    child.stdin.flush()
+                self.assertEqual([child.stdout.readline() for child in children], ["20\n", "20\n"])
                 text = self.notes(kind)
                 for name in ("window a", "window b"):
                     self.assertEqual([n for n in range(20) if f"{name} number {n} " not in text], [])

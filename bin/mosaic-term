@@ -62,6 +62,7 @@ import queue
 import re
 import shutil
 import socket
+import stat
 import time
 import shlex
 import signal
@@ -374,17 +375,80 @@ SESSION_DIR = os.path.expanduser("~/.config/mosaic-term/sessions")
 SESSION_FILE = os.path.join(SESSION_DIR, "last.yaml")
 ORCHESTRATOR_FILE = os.path.expanduser("~/.config/mosaic-term/orchestrator.md")
 SETUP_DIR = os.path.join(SESSION_DIR, "setups")      # named setups: one file each
-RUNTIME_DIR = os.path.join(GLib.get_user_runtime_dir(), "mosaic-term")
 # Sandboxed agents (Codex) can't connect to the socket but may write under /tmp:
 # they drop requests as files here instead. 0700, so only your user can use it.
 SPOOL_ROOT = f"/tmp/mosaic-term-{os.getuid()}"
+MAC = sys.platform == "darwin"
+
+
+def runtime_dir(base):
+    """Folder of the control sockets. On a Mac the path of a socket has room for 103 bytes only."""
+    path = os.path.join(base, "mosaic-term")
+    return os.path.join(SPOOL_ROOT, "run") if MAC and len(os.fsencode(os.path.join(path, "9999999.sock"))) >= 104 else path
+
+
+RUNTIME_DIR = runtime_dir(GLib.get_user_runtime_dir())
 
 PCRE2_CASELESS, PCRE2_MULTILINE, PCRE2_UTF = 0x8, 0x400, 0x80000
 URL_RE = r"\b(?:https?|ftp|file)://[^\s<>\"'`]*[^\s<>\"'`.,;:!?)\]]"
 PATH_RE = r"(?:~|\.{1,2})?/?(?:[\w.@+-]+/)+[\w.@+-]+(?::\d+){0,2}"
 
 
+# ----------------------------------------------------------- platform ----
+# Everything that is different on a Mac. MAC is looked at when a function is called; what only a Mac has is loaded there, on first use.
+# Linux reads /proc. A Mac has libproc and sysctl instead: quick enough for the window's own thread, which ps and lsof are not.
+def mac_call(name, *args):
+    """A function of the Mac's system library, with its int result."""
+    import ctypes
+    if not hasattr(mac_call, "lib"):
+        mac_call.lib = ctypes.CDLL(None, use_errno=True)
+    return getattr(mac_call.lib, name)(*args)
+
+
+def mac_pidinfo(pid, flavor, size, arg=0):
+    """Bytes of a struct about a process, or None: gone, not ours, or not as large as we know it."""
+    import ctypes
+    buf = ctypes.create_string_buffer(size)
+    got = mac_call("proc_pidinfo", ctypes.c_int(int(pid)), ctypes.c_int(flavor), ctypes.c_uint64(arg), buf, ctypes.c_int(size))
+    return buf.raw if got == size else None
+
+
+def mac_procargs(pid):
+    """What sysctl says about the arguments of a process (KERN_PROCARGS2), or b"". The environment is in it too: only for parse_procargs."""
+    import ctypes
+    name, size = (ctypes.c_int * 3)(1, 49, int(pid)), ctypes.c_size_t(0)
+    ask = lambda buf: mac_call("sysctl", name, ctypes.c_uint(3), buf, ctypes.byref(size), None, ctypes.c_size_t(0))  # noqa: E731
+    if ask(None):
+        return b""
+    buf = ctypes.create_string_buffer(min(size.value + 4096, (1 << 20) + 4))
+    size.value = len(buf)
+    return b"" if ask(buf) or size.value >= len(buf) else buf.raw[:size.value]     # a buffer that is too small gets the wrong end of it
+
+
+def parse_procargs(data):
+    """The arguments in a KERN_PROCARGS2 answer: their number, the program's path with NULs up to a multiple of 8, the arguments.
+    What follows is the environment, but nothing marks where it starts, and a program that wrote over its arguments can leave fewer
+    than their number. So [], unknown, when one looks like NAME=value (unless it is codex's own -c NAME=value), or when the answer is cut."""
+    count, end = int.from_bytes(data[:4], sys.byteorder, signed=True), data.find(b"\0", 4)
+    start = 4 + (end - 4) // 8 * 8 + 8
+    if count <= 0 or end < 0 or data[end:start].strip(b"\0"):
+        return []
+    parts = data[start:].split(b"\0", count)
+    args = [a.decode(errors="replace") for a in parts[:count]] if len(parts) > count else []
+    options = ("-c", "--config") if agent_name(args) == "codex" else ()
+    if any(re.match(r"(?!\w+://)[^\s=-][^\s=]*=", a) and before not in options for before, a in zip(["", *args], args)):
+        return []
+    return args
+
+
+def parse_lsof(text):
+    """File names in the output of lsof -F n."""
+    return [line[1:] for line in text.splitlines() if line.startswith("n")]
+
+
 def proc_argv(pid):
+    if MAC:
+        return [a for a in parse_procargs(mac_procargs(pid)) if a]
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as f:
             return [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
@@ -395,6 +459,11 @@ def proc_argv(pid):
 def group_pids(pgid):
     """pgid first, then every other process in that process group."""
     out = [pgid]
+    if MAC:
+        import ctypes
+        pids = (ctypes.c_int * 4096)()
+        n = mac_call("proc_listpgrppids", ctypes.c_int(pgid), pids, ctypes.c_int(ctypes.sizeof(pids)))
+        return out + [p for p in pids[:max(0, n)] if p > 0 and p != pgid]
     for d in os.listdir("/proc"):
         if not d.isdigit() or int(d) == pgid:
             continue
@@ -409,7 +478,10 @@ def group_pids(pgid):
 
 
 def start_ticks(pid):
-    """When a process was started, in clock ticks since boot. With the pid it names one process for good."""
+    """When a process was started: clock ticks since boot, on a Mac microseconds since 1970. With the pid it names one process for good."""
+    if MAC:
+        info = mac_pidinfo(pid, 3, 136)                     # PROC_PIDTBSDINFO
+        return int.from_bytes(info[120:128], sys.byteorder) * 1_000_000 + int.from_bytes(info[128:136], sys.byteorder) if info else None
     try:
         with open(f"/proc/{pid}/stat") as f:
             return int(f.read().rsplit(")", 1)[1].split()[19])
@@ -420,9 +492,136 @@ def start_ticks(pid):
 def process_start(pid):
     """Time when a process was started."""
     ticks = start_ticks(pid)
+    if MAC:
+        return ticks and ticks / 1e6
     return ticks and time.time() - time.clock_gettime(time.CLOCK_BOOTTIME) + ticks / os.sysconf("SC_CLK_TCK")
 
 
+def proc_cwd(pid):
+    """The folder a process is in, or None."""
+    if MAC:
+        info = mac_pidinfo(pid, 9, 2352)                    # PROC_PIDVNODEPATHINFO
+        return os.fsdecode(info[152:1176].split(b"\0")[0]) or None if info else None
+    try:
+        return os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return None
+
+
+def open_files(pid):
+    """Names of the files a process has open. On a Mac lsof has to look, which takes a while: only from threads."""
+    if MAC:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            yield from parse_lsof(subprocess.run(["/usr/sbin/lsof", "-nP", "-w", "-F", "n", "-p", str(pid)], stdin=subprocess.DEVNULL,
+                                                 capture_output=True, timeout=5).stdout.decode(errors="replace"))
+        return
+    for fd in os.listdir(f"/proc/{pid}/fd"):
+        yield os.readlink(f"/proc/{pid}/fd/{fd}")
+
+
+def open_folder(path):
+    """A descriptor that keeps hold of a folder, whatever its path leads to later."""
+    return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC if MAC else os.O_PATH | os.O_DIRECTORY)
+
+
+def folder_path(fd):
+    """Where the folder of a descriptor is now. OSError when nobody can say."""
+    if not MAC:
+        return os.readlink(f"/proc/self/fd/{fd}")
+    path = os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b"\0")[0])
+    if os.path.realpath(path) != path or not os.path.samestat(os.lstat(path), os.fstat(fd)):    # it may still give the name from before,
+        raise FileNotFoundError(f"the folder is no longer at {path}")                           # and a link may wait there
+    return path
+
+
+# Runs a check on a Mac, which has neither /proc/self/fd nor timeout: descriptor of the folder, command, log, result file.
+CHECK_HELPER = r"""
+import os, signal, subprocess, sys
+fd, check, log, rc = int(sys.argv[1]), *sys.argv[2:]
+code = 126
+with open(log, "wb") as out:
+    try:
+        os.fchdir(fd)
+        os.close(fd)
+        code = 127
+        p = subprocess.Popen(["bash", "-c", check], stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+    except OSError as e:
+        out.write(f"the check did not run: {e}\n".encode(errors="replace"))
+    else:
+        try:
+            code = p.wait(900)
+            code = 128 - code if code < 0 else code
+        except subprocess.TimeoutExpired:
+            code = 124
+            for sign in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(p.pid, sign)
+                    p.wait(5)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+with open(rc + ".tmp", "w") as f:
+    f.write(f"{code}\n")
+os.replace(rc + ".tmp", rc)
+"""
+
+
+def own_folder(path):
+    """Make this folder below /tmp, or use it when it is really ours: no link, and nobody else can write into it."""
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(path, 0o700)
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+        raise PermissionError(f"{path} is a link, belongs to another user, or others can write into it")
+    os.chmod(path, 0o700)
+
+
+# Files that a Mac may open. Its `open` RUNS programs, .command, .terminal, .app ..., and a path may come from what an agent wrote.
+LOOK_AT = {".pdf", ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".webp", ".heic", ".svg", ".html", ".htm", ".md", ".markdown",
+           ".txt", ".log", ".csv", ".tsv", ".json", ".yaml", ".yml", ".tex", ".bib"}
+
+
+def open_outside(target):
+    """Open a file, folder or address with the desktop's own program. A Mac only shows everything unusual in the Finder."""
+    if not MAC:
+        subprocess.Popen(["xdg-open", target])
+        return
+    if re.match(r"https?://", target, re.I):
+        subprocess.Popen(["/usr/bin/open", target])
+        return
+    if re.match(r"[a-z][a-z0-9+.-]*://", target, re.I):
+        try:
+            target, host = GLib.filename_from_uri(target)
+        except GLib.Error:
+            return                      # neither the web nor a file
+        if host not in (None, "", "localhost"):
+            return
+    path = os.path.realpath(target)     # a link is what it leads to
+    kind = os.path.splitext(path)[1].lower()
+    look = not kind and not os.path.exists(os.path.join(path, "Contents")) if os.path.isdir(path) else \
+        kind in LOOK_AT and os.path.isfile(path) and not os.access(path, os.X_OK)
+    subprocess.Popen(["/usr/bin/open", path] if look else ["/usr/bin/open", "-R", path])
+
+
+def notify(text):
+    """A desktop notification. The text is an argument, never a part of a script."""
+    if MAC:
+        with contextlib.suppress(OSError):
+            subprocess.Popen(["/usr/bin/osascript", "-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)",
+                              "-e", "end run", "--", "Mosaic", text])
+    elif shutil.which("notify-send"):
+        subprocess.Popen(["notify-send", "-i", "mosaic-term", "-a", "Mosaic", "Mosaic", text])
+
+
+def cmd_held(state):
+    """Is Cmd held, and nothing else? Never on Linux, where the same question means Ctrl."""
+    if not MAC:
+        return False
+    kinds = Gdk.ModifierType
+    cmd = Gdk.Keymap.get_for_display(Gdk.Display.get_default()).get_modifier_mask(Gdk.ModifierIntent.PRIMARY_ACCELERATOR)
+    return bool(state & cmd) and not state & (kinds.SHIFT_MASK | kinds.CONTROL_MASK | kinds.MOD1_MASK) & ~cmd
+
+
+# --------------------------------------------------- which agent is it ----
 def agent_name(argv):
     for a in argv[:3]:
         base = os.path.basename(a)
@@ -445,8 +644,7 @@ def claude_session(pid):
 
 def codex_session(pid):
     try:
-        for fd in os.listdir(f"/proc/{pid}/fd"):
-            target = os.readlink(f"/proc/{pid}/fd/{fd}")
+        for target in open_files(pid):
             m = re.search(r"rollout-.*?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$", target)
             if m:
                 return m.group(1)
@@ -459,10 +657,10 @@ def agy_session(pids):
     """Google Antigravity (agy) keeps its conversation's files open while it runs."""
     for pid in pids:
         try:
-            for fd in os.listdir(f"/proc/{pid}/fd"):
+            for target in open_files(pid):
                 m = re.search(r"antigravity-cli/(?:presence|conversations)/"
                               r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.(?:lock|db)$",
-                              os.readlink(f"/proc/{pid}/fd/{fd}"))
+                              target)
                 if m:
                     return m.group(1)
         except OSError:
@@ -479,8 +677,9 @@ def find_session(tool, pgid):
     return None, None
 
 
-def restore_command(pgid, argv, session=None):
-    """(command, autorun) that brings back what a pane is running."""
+def restore_command(pgid, argv, session=None, current=None):
+    """(command, autorun) that brings back what a pane is running. current: its conversation as a thread found it, for a Mac,
+    where looking for it takes too long here."""
     for pid in group_pids(pgid):
         args = proc_argv(pid)
         name = agent_name(args)
@@ -529,12 +728,12 @@ def restore_command(pgid, argv, session=None):
                 if a in ("-c", "--continue"):
                     continue
                 extra.append(shlex.quote(a))
-            sid = agy_session(group_pids(pgid))
+            sid = current if MAC else agy_session(group_pids(pgid))
             # no open conversation = nothing was said yet; --continue would open another pane's
             base = f"agy --conversation {sid}" if sid else "agy"
             return base + (" " + " ".join(extra) if extra else ""), True
         if name == "codex":
-            sid = codex_session(pid) or session
+            sid = (current if MAC else codex_session(pid)) or session
             extra = ""
             llm = llm_of(args)
             if llm[1]:
@@ -749,6 +948,12 @@ def memory_action(root, action, args, author, may_edit, kind):
     raise ValueError(FAILURE_USAGE if failures else 'usage: mosaic memory [add "fact" | patch "old" "new" | remove "text"]')
 
 
+def files_inside(root, files):
+    """Those that are files and, whatever links lead to them, inside the project."""
+    inside = os.path.join(os.path.realpath(root), "")
+    return [f for f in files if os.path.isfile(f) and os.path.realpath(f).startswith(inside)]
+
+
 NOTE_COUNTS = {}                # file -> (its time and size, (entries, characters))
 
 
@@ -768,7 +973,8 @@ def note_counts(root):
             entries = memory_entries(root, kind)
             NOTE_COUNTS[path] = (s.st_mtime_ns, s.st_size), (len(entries), sum(len(e) + 3 for e in entries))
         out[kind] = NOTE_COUNTS[path][1]
-    drafts = [f for f in glob.glob(os.path.join(glob.escape(root), ".tasks", "handoff-*.md")) if not f.endswith(".done.md")]
+    drafts = [f for f in files_inside(root, glob.glob(os.path.join(glob.escape(root), ".tasks", "handoff-*.md")))
+              if not f.endswith(".done.md") and not os.path.islink(f)]
     out["handoffs"] = sorted(drafts, key=lambda f: ((re.findall(r"-(\d{8}-\d{6}(?:-\d+)?)\.md$", f) or [""])[0], f), reverse=True)
     return out
 
@@ -779,9 +985,7 @@ def recall(root, words):
     if not words:
         raise ValueError('usage: mosaic recall "words"')
     out = [f"{kind}: {e}" for kind in NOTES for e in memory_entries(root, kind) if all(w in e.lower() for w in words)]
-    inside = os.path.join(os.path.realpath(root), "")
-    files = [f for f in glob.glob(os.path.join(root, ".tasks", "**", "*.md"), recursive=True)
-             if os.path.isfile(f) and os.path.realpath(f).startswith(inside)]
+    files = files_inside(root, glob.glob(os.path.join(root, ".tasks", "**", "*.md"), recursive=True))
     for path in sorted(files, key=os.path.getmtime, reverse=True)[:300]:
         with open(path, errors="replace") as f:
             for i, ln in enumerate(f.read(200_000).splitlines(), 1):
@@ -1594,10 +1798,14 @@ class Task:
                 with contextlib.suppress(FileNotFoundError):        # an older check that ends just now renames its file
                     os.remove(os.path.join(self.folder, name))
         self.d["mark"] = uuid.uuid4().hex[:12]
-        log, rc = shlex.quote(self.check_file("log")), shlex.quote(self.check_file("rc"))
-        subprocess.Popen(["bash", "-c", f"timeout 900 bash -c {shlex.quote(self.d['check'])} > {log} 2>&1; "
-                          f"echo $? > {rc}.tmp; mv {rc}.tmp {rc}"], cwd=f"/proc/self/fd/{folder}", start_new_session=True,
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        quiet = {"start_new_session": True, "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+        if MAC:
+            subprocess.Popen([sys.executable, "-I", "-c", CHECK_HELPER, str(folder), self.d["check"], self.check_file("log"), self.check_file("rc")],
+                             pass_fds=(folder,), **quiet)
+        else:
+            log, rc = shlex.quote(self.check_file("log")), shlex.quote(self.check_file("rc"))
+            subprocess.Popen(["bash", "-c", f"timeout 900 bash -c {shlex.quote(self.d['check'])} > {log} 2>&1; "
+                              f"echo $? > {rc}.tmp; mv {rc}.tmp {rc}"], cwd=f"/proc/self/fd/{folder}", **quiet)
         self.save(state="checking", check_started=time.time())
 
     def check_result(self):
@@ -2343,14 +2551,22 @@ def advance_task(ask, task, panes):
             close_attempt(ask, task, info, "no check")
             end_task(task, "reported")
             return "REPORTED (no check defined)", budget_words(task) + task.text()
+        gone = "ITS FOLDER IS GONE, THE CHECK DID NOT RUN", d["cwd"]
         try:
-            folder = os.open(d["cwd"], os.O_PATH | os.O_DIRECTORY)      # held open: the check runs in the folder that was allowed,
-        except OSError:                                                 # whatever its path leads to by then
-            return "ITS FOLDER IS GONE, THE CHECK DID NOT RUN", d["cwd"]
+            folder = open_folder(d["cwd"])      # held open: the check runs in the folder that was allowed,
+        except OSError:                         # whatever its path leads to by then
+            return gone
         try:
-            where = os.readlink(f"/proc/self/fd/{folder}")
+            try:
+                where = folder_path(folder)
+            except OSError:
+                return gone
             r = ask({"cmd": "check_ok", "check": d["check"], "cwd": where})
-            if r["answer"] == "yes" and r.get("cwd", where) == where == os.readlink(f"/proc/self/fd/{folder}"):
+            try:
+                same = r["answer"] != "yes" or folder_path(folder) == where
+            except OSError:
+                return gone
+            if r["answer"] == "yes" and same and r.get("cwd", where) == where:
                 task.start_check(folder)
         finally:
             os.close(folder)
@@ -2574,6 +2790,11 @@ def control_client(argv):
     hidden = sock_path and os.path.isdir(os.environ.get("MOSAIC_SPOOL") or "")    # a sandbox hides the socket: use the spool
     if not hidden and (not sock_path or not os.path.exists(sock_path)):
         live = []
+        if MAC and RUNTIME_DIR.startswith(SPOOL_ROOT + "/") and os.path.lexists(SPOOL_ROOT):
+            try:
+                own_folder(SPOOL_ROOT)          # else somebody else could play the window
+            except OSError as e:
+                sys.exit(f"mosaic: {e}")
         for path in glob.glob(os.path.join(RUNTIME_DIR, "*.sock")):
             try:
                 os.kill(int(os.path.basename(path)[:-5]), 0)
@@ -2942,7 +3163,7 @@ class ImageView(Gtk.Box):
     def on_thumb_press(self, w, ev, path):
         w.dragging = False
         if ev.type == Gdk.EventType._2BUTTON_PRESS:
-            subprocess.Popen(["xdg-open", path])
+            open_outside(path)
             return True
         return False
 
@@ -3055,7 +3276,7 @@ class PdfView(Gtk.Box):
 
     def open_external(self):
         if self.path and os.path.exists(self.path):
-            subprocess.Popen(["xdg-open", self.path])
+            open_outside(self.path)
 
     def show_name(self):
         text = os.path.basename(self.path) if self.path else ""
@@ -3258,10 +3479,13 @@ class BoardView(Gtk.Box):
     def __init__(self, pane):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
         try:
-            gi.require_version("WebKit2", "4.0")
-        except ValueError:         # Ubuntu 24.04 and newer only have 4.1
-            gi.require_version("WebKit2", "4.1")
-        from gi.repository import WebKit2       # loaded only when a board is open
+            try:
+                gi.require_version("WebKit2", "4.0")
+            except ValueError:     # Ubuntu 24.04 and newer only have 4.1
+                gi.require_version("WebKit2", "4.1")
+            from gi.repository import WebKit2   # loaded only when a board is open
+        except (ValueError, ImportError):       # a Mac has none
+            WebKit2 = None
         self.WebKit2, self.pane = WebKit2, pane
         self.path, self.stamp, self.ready, self.pending, self.closed = None, None, False, None, False
         cache = os.path.expanduser("~/.cache/mosaic-term")
@@ -3292,6 +3516,12 @@ class BoardView(Gtk.Box):
             bar.pack_end(b, False, False, 0)
         self.pack_start(bar, False, False, 0)
 
+        self.web = None
+        self.connect("destroy", lambda *_: setattr(self, "closed", True))
+        if not WebKit2:
+            hint.set_text("")
+            self.pack_start(Gtk.Label(label="The blackboard needs WebKit2, which this computer does not have.", wrap=True, margin=24), True, True, 0)
+            return
         content = WebKit2.UserContentManager()
         content.register_script_message_handler("ask")
         content.connect("script-message-received::ask", lambda _c, m: self.ask(m.get_js_value().to_string()))
@@ -3301,14 +3531,14 @@ class BoardView(Gtk.Box):
         self.web.connect("decide-policy", self.on_policy)
         self.web.connect("context-menu", lambda *_: True)
         self.pack_start(self.web, True, True, 0)
-        self.connect("destroy", lambda *_: setattr(self, "closed", True))
         GLib.timeout_add(350, self.poll)
 
     def show_file(self, path):
         self.path, self.stamp, self.ready, self.pending = path, None, False, None
         self.file_btn.get_child().set_markup(tracked(os.path.basename(path) + "  ▾", THEME["text"], size="x-small", spacing=600))
         folder = GLib.filename_to_uri(os.path.dirname(path), None) + "/"
-        self.web.load_html(BOARD_PAGE % {"katex": KATEX, "js": self.js}, folder)
+        if self.web:
+            self.web.load_html(BOARD_PAGE % {"katex": KATEX, "js": self.js}, folder)
 
     def on_load(self, _w, event):
         if event == self.WebKit2.LoadEvent.FINISHED:
@@ -3325,12 +3555,12 @@ class BoardView(Gtk.Box):
             return False
         uri = action.get_request().get_uri() or ""
         if uri.startswith(("http://", "https://")):
-            subprocess.Popen(["xdg-open", uri])
+            open_outside(uri)
         decision.ignore()
         return True
 
     def poll(self):
-        if self.closed:
+        if self.closed or not self.web:
             return False
         if self.path:
             try:
@@ -3368,13 +3598,14 @@ class BoardView(Gtk.Box):
             self.web.run_javascript(f"board({json.dumps(html)}, {json.dumps(note)})", None, None, None)
 
     def zoom(self, k):
-        self.web.set_zoom_level(max(0.5, min(3.0, self.web.get_zoom_level() * k)))
+        if self.web:
+            self.web.set_zoom_level(max(0.5, min(3.0, self.web.get_zoom_level() * k)))
 
     def edit(self):
         if self.path and not os.path.exists(self.path):
             with open(self.path, "a"):
                 pass
-        subprocess.Popen(["code", "-g", self.path] if shutil.which("code") else ["xdg-open", self.path])
+        subprocess.Popen(["code", "-g", self.path]) if shutil.which("code") else open_outside(self.path)
 
     def choose(self):
         app, folder = self.pane.app, self.pane.cwd
@@ -4794,12 +5025,7 @@ class Pane:
 
     def live_cwd(self):
         """Folder the shell is in right now (follows cd)."""
-        if self.pid:
-            try:
-                return os.readlink(f"/proc/{self.pid}/cwd")
-            except OSError:
-                pass
-        return self.cwd
+        return self.pid and proc_cwd(self.pid) or self.cwd
 
     def foreground(self):
         """(pgid, argv) of what's running in the pane, or None at a prompt."""
@@ -4870,7 +5096,8 @@ class Pane:
             spec["role"], spec["team"] = self.role, self.team
         fg = self.foreground()
         if fg:
-            cmd, autorun = restore_command(*fg, self.session)
+            agent, _pid, found = self.found         # only for the process that it was found for
+            cmd, autorun = restore_command(*fg, self.session, found if agent == (tool_name(fg[1]), fg[0]) else None)
             if cmd:
                 spec["command"] = cmd
                 if not autorun:
@@ -4907,11 +5134,11 @@ class Pane:
             sid, (agent, pid, found) = None, self.found
             if tool == "claude":
                 sid = claude_session(fg[0])
-            elif tool == "codex":
+            elif tool == "codex" and not MAC:
                 sid = codex_session(fg[0]) or codex_session(pid)
             elif agent == (tool, fg[0]):
                 sid = found
-            self.hidden = (tool, fg[0]) if tool == "google" or tool == "codex" and not sid else None
+            self.hidden = (tool, fg[0]) if tool == "google" or tool == "codex" and (MAC or not sid) else None
             if sid:
                 self.saw_session(sid, since)
         if not fg or not sid:
@@ -5010,13 +5237,13 @@ class Pane:
         return False
 
     def on_click(self, term, ev):
-        if ev.button != 1 or not ev.state & Gdk.ModifierType.CONTROL_MASK:
+        if ev.button != 1 or not (ev.state & Gdk.ModifierType.CONTROL_MASK or cmd_held(ev.state)):
             return False
         text, tag = term.match_check_event(ev)
         if not text:
             return False
         if tag == self.url_tag:
-            subprocess.Popen(["xdg-open", text])
+            open_outside(text)
             return True
         return self.open_path(text)
 
@@ -5031,7 +5258,7 @@ class Pane:
         if line and shutil.which("code"):
             subprocess.Popen(["code", "-g", f"{path}:{line}"])
         else:
-            subprocess.Popen(["xdg-open", path])
+            open_outside(path)
         return True
 
     # ----------------------------------------------------------- search --
@@ -6053,6 +6280,9 @@ class Mosaic(Gtk.Window):
     def view_file(self, path):
         """Minimal built-in read-only viewer (does not launch VS Code)."""
         try:
+            root = project_root(self.boss_folder())
+            if not files_inside(root, [path]) and project_root(os.path.dirname(os.path.realpath(path))) != root:     # or in a worktree of it
+                raise OSError("there is no such file in this project")
             with open_plain(path) as f:
                 text = f.read(500_000)
                 if f.read(1):
@@ -7081,6 +7311,9 @@ class Mosaic(Gtk.Window):
     # ------------------------------------------------------ control socket --
     def start_server(self):
         try:
+            if MAC and RUNTIME_DIR.startswith(SPOOL_ROOT + "/"):
+                own_folder(SPOOL_ROOT)
+                own_folder(RUNTIME_DIR)
             os.makedirs(RUNTIME_DIR, mode=0o700, exist_ok=True)
             os.chmod(RUNTIME_DIR, 0o700)
             path = os.path.join(RUNTIME_DIR, f"{os.getpid()}.sock")
@@ -7096,6 +7329,8 @@ class Mosaic(Gtk.Window):
         except Exception as e:  # noqa: BLE001
             print("mosaic-term: control socket disabled:", e, file=sys.stderr)
         try:
+            if MAC:
+                own_folder(SPOOL_ROOT)
             os.makedirs(SPOOL_ROOT, mode=0o700, exist_ok=True)
             os.chmod(SPOOL_ROOT, 0o700)
             st = os.stat(SPOOL_ROOT)
@@ -7380,8 +7615,7 @@ class Mosaic(Gtk.Window):
         if self.is_active() or any(p.window and p.window.is_active() for p in self.panes):
             return
         self.set_urgency_hint(True)
-        if shutil.which("notify-send"):
-            subprocess.Popen(["notify-send", "-i", "mosaic-term", "-a", "Mosaic", "Mosaic", text])
+        notify(text)
 
     def on_ask(self, me, text, to):
         text = " ".join(text.split())[:1500]
@@ -7515,7 +7749,7 @@ class Mosaic(Gtk.Window):
 
     def open_layouts_folder(self):
         os.makedirs(LAYOUT_DIR, exist_ok=True)
-        subprocess.Popen(["xdg-open", LAYOUT_DIR])
+        open_outside(LAYOUT_DIR)
 
     def error(self, title, text):
         d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.WARNING,
@@ -7948,11 +8182,12 @@ class Mosaic(Gtk.Window):
         key = (Gdk.keyval_name(ev.keyval) or "").lower()
         p = hint or (self.current if self.current and self.current.term.has_focus() else self.cur())
 
+        cmd = key in ("c", "v") and cmd_held(ev.state) and p.term.has_focus()       # else it belongs to an entry
         if ctrl and shift and key == "d":
             p.toggle_detach()
-        elif ctrl and shift and key == "c":
+        elif (ctrl and shift or cmd) and key == "c":
             p.term.copy_clipboard_format(Vte.Format.TEXT)
-        elif ctrl and shift and key == "v":
+        elif (ctrl and shift or cmd) and key == "v":
             p.term.paste_clipboard()
         elif ctrl and shift and key == "z" and not p.window:
             self.toggle_zoom(p)

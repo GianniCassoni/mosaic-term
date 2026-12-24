@@ -21,4 +21,5 @@ if not parts:
     print("::error::no test report:%0A" + text[-1500:].replace("%", "%25").replace("\n", "%0A"))
 PY
 fi
+grep -E "^folder_path after|^Ran |skipped=" "$log" | while IFS= read -r line; do echo "::notice::$line"; done
 exit "$code"
