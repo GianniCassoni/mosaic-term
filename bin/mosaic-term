@@ -723,6 +723,7 @@ def write_hooks():
     hook = [{"type": "command", "command": shlex.quote(SIGNAL), "timeout": 5}]
     hooks = {e: [{"hooks": hook}] for e in ("SessionStart", "UserPromptSubmit", "Stop")}
     hooks["Notification"] = [{"matcher": "permission_prompt|elicitation_dialog|agent_needs_input", "hooks": hook}]
+    os.makedirs(os.path.dirname(HOOKS_FILE), exist_ok=True)     # started without the installer
     tmp = f"{HOOKS_FILE}.{os.getpid()}.tmp"         # two windows may open at the same moment
     with open(tmp, "w") as f:
         json.dump({"hooks": hooks}, f, indent=1)
@@ -2358,11 +2359,15 @@ _icon_cache = {}
 def icon_pixbuf(name, size=16):
     key = (name, size)
     if key not in _icon_cache:
-        loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
-        loader.set_size(size, size)
-        loader.write(ICONS.get(name, ICONS["grid"]).encode())
-        loader.close()
-        _icon_cache[key] = loader.get_pixbuf()
+        try:
+            loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
+            loader.set_size(size, size)
+            loader.write(ICONS.get(name, ICONS["grid"]).encode())
+            loader.close()
+            _icon_cache[key] = loader.get_pixbuf()
+        except GLib.Error:          # no SVG support (package librsvg2-common): an empty icon, not a crash
+            _icon_cache[key] = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, size, size)
+            _icon_cache[key].fill(0)
     return _icon_cache[key]
 
 
@@ -2892,7 +2897,10 @@ class BoardView(Gtk.Box):
 
     def __init__(self, pane):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
-        gi.require_version("WebKit2", "4.0")
+        try:
+            gi.require_version("WebKit2", "4.0")
+        except ValueError:         # Ubuntu 24.04 and newer only have 4.1
+            gi.require_version("WebKit2", "4.1")
         from gi.repository import WebKit2       # loaded only when a board is open
         self.WebKit2, self.pane = WebKit2, pane
         self.path, self.stamp, self.ready, self.pending, self.closed = None, None, False, None, False
@@ -4403,7 +4411,10 @@ class Pane:
         t = self.term
         _col, row = t.get_cursor_position()
         start = max(0, row - n + 1)
-        text = t.get_text_range(start, 0, row, t.get_column_count() - 1, None)
+        if hasattr(t, "get_text_range_format"):     # VTE 0.72 and newer, where get_text_range gives Python nothing any more
+            text = t.get_text_range_format(Vte.Format.TEXT, start, 0, row, t.get_column_count() - 1)
+        else:
+            text = t.get_text_range(start, 0, row, t.get_column_count() - 1, None)
         text = text[0] if isinstance(text, tuple) else text
         return "\n".join(line.rstrip() for line in (text or "").splitlines()).rstrip()
 

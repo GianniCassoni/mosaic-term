@@ -158,8 +158,8 @@ Neither has been tried on a real machine yet. Reports are welcome.
 
 ## Requirements and known limits
 
-- **Platform & required packages**: Linux (Ubuntu/Debian tested), Python 3, GTK 3 / PyGObject (`python3-gi`, `python3-gi-cairo`, `gir1.2-gtk-3.0`), VTE (`gir1.2-vte-2.91`), PyYAML (`python3-yaml`), and `git` (for `OWN COPY` worktrees and `mosaic changes` / `mosaic accept`).
-- **Optional packages**: `gir1.2-webkit2-4.0`, `pandoc`, and `libjs-katex` (`blackboard` layout); `latexmk` and `poppler-utils` (`paper` layout); `notify-send` (`libnotify-bin`) for unfocused desktop notifications; and any supported AI CLIs (`claude`, `codex`, `agy`).
+- **Platform & required packages**: Linux (tests pass on Ubuntu 22.04 and 24.04), Python 3, GTK 3 / PyGObject (`python3-gi`, `python3-gi-cairo`, `gir1.2-gtk-3.0`), VTE (`gir1.2-vte-2.91`), PyYAML (`python3-yaml`), and `git` (for `OWN COPY` worktrees and `mosaic changes` / `mosaic accept`).
+- **Optional packages**: `librsvg2-common` (icons); `gir1.2-webkit2-4.0` (`-4.1` on Ubuntu 24.04), `pandoc`, and `libjs-katex` (`blackboard` layout); `latexmk` and `poppler-utils` (`paper` layout); `notify-send` (`libnotify-bin`) for unfocused desktop notifications; `xdg-open` (`xdg-utils`) for links and folders; and any supported AI CLIs (`claude`, `codex`, `agy`).
 - **Known limit (`agy` redraw flicker on older VTE)**: VTE versions older than 0.72 / 0.74 (such as VTE 0.68.0 on Ubuntu 22.04) lack Mode 2026 synchronized output, which can cause redraw flicker or tearing in Antigravity (`agy`). Workarounds: run `agy --hub`, upgrade VTE, or run standalone `agy` in a terminal with synchronized output (such as Kitty, Ghostty, or Alacritty).
 
 ## Author & License

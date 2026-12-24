@@ -44,9 +44,16 @@ fi
 missing_opt_pkgs=()
 missing_opt_notes=()
 
-if ! python3 -c 'import gi; gi.require_version("WebKit2","4.0"); from gi.repository import WebKit2' >/dev/null 2>&1; then
-    missing_opt_pkgs+=(gir1.2-webkit2-4.0)
-    missing_opt_notes+=("  - gir1.2-webkit2-4.0  (Blackboard live Markdown view)")
+if ! python3 -c 'import gi; gi.require_version("WebKit2","4.0"); from gi.repository import WebKit2' >/dev/null 2>&1 \
+    && ! python3 -c 'import gi; gi.require_version("WebKit2","4.1"); from gi.repository import WebKit2' >/dev/null 2>&1; then
+    webkit=gir1.2-webkit2-4.0           # Ubuntu 24.04 and newer only have 4.1
+    if apt-cache show gir1.2-webkit2-4.1 >/dev/null 2>&1; then webkit=gir1.2-webkit2-4.1; fi
+    missing_opt_pkgs+=("$webkit")
+    missing_opt_notes+=("  - $webkit  (Blackboard live Markdown view)")
+fi
+if ! python3 -c 'import gi; gi.require_version("GdkPixbuf","2.0"); from gi.repository import GdkPixbuf; GdkPixbuf.PixbufLoader.new_with_type("svg")' >/dev/null 2>&1; then
+    missing_opt_pkgs+=(librsvg2-common)
+    missing_opt_notes+=("  - librsvg2-common     (icons)")
 fi
 if ! command -v pandoc >/dev/null 2>&1; then
     missing_opt_pkgs+=(pandoc)
