@@ -2,9 +2,10 @@
 """Draw all figures of the documentation next to this file.
 
     python3 make_figures.py              everything
-    python3 make_figures.py hero teams   only these (hero, teams, task, layouts, film)
+    python3 make_figures.py hero teams   only these (hero, teams, task, layouts,
+                                         orchestrator, super, film, orchestrator_film)
 
-Python standard library only. The film (mosaic.mp4, mosaic.gif) also needs ffmpeg and ImageMagick.
+Python standard library only. The films (mosaic.mp4, mosaic.gif, orchestrator.mp4) also need ffmpeg and ImageMagick.
 """
 import importlib
 import sys
@@ -16,7 +17,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "src"))
 
 # figure -> module in src/ with a function make_<figure>(folder)
-FIGURES = {"hero": "hero", "teams": "flow", "task": "flow", "layouts": "layouts", "film": "film"}
+FIGURES = {"hero": "hero", "teams": "flow", "task": "flow", "layouts": "layouts",
+           "orchestrator": "orchestrator", "super": "supermosaic", "film": "film", "orchestrator_film": "film"}
 
 
 def main():

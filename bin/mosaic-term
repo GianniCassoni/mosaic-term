@@ -531,7 +531,10 @@ def project_root(cwd):
                     target = f.read().split("gitdir:", 1)[1].strip()
                 target = os.path.normpath(os.path.join(d, target))
                 if "/.git/worktrees/" in target:
-                    return target.split("/.git/worktrees/")[0]
+                    with open(os.path.join(target, "gitdir")) as f:      # the repository must know this worktree too:
+                        back = os.path.join(target, f.read().strip())    # else any folder could claim its saved checks
+                    if os.path.realpath(back) == os.path.realpath(git):
+                        return target.split("/.git/worktrees/")[0]
             except (OSError, IndexError):
                 pass
             return d
@@ -4145,6 +4148,7 @@ class Mosaic(Gtk.Window):
 
     @staticmethod
     def _save_allowed_checks(path, data):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path + ".tmp", "w") as f:
             json.dump(data, f, indent=1)
         os.replace(path + ".tmp", path)
@@ -4156,7 +4160,7 @@ class Mosaic(Gtk.Window):
         if self.strict_checks:
             ctx.remove_class("on")
             self.allow_btn.get_child().set_text("AUTO-ALLOW OFF")
-            self.allow_btn.set_tooltip_text(f"Strict: every check command asks you first ({rules} paused). Click to manage")
+            self.allow_btn.set_tooltip_text(f"Ask on new check commands ({rules} always allowed). Click to manage")
         else:
             ctx.add_class("on")
             for d in getattr(self, "check_windows", []):     # questions still open: AUTO-ALLOW answers them
@@ -5757,6 +5761,10 @@ class Mosaic(Gtk.Window):
             return "yes"
         if key in self.refused:
             return "no"
+        _, allowed = self._load_allowed_checks()
+        rules = allowed.get(root)
+        if isinstance(rules, list) and any(isinstance(c, str) and c == command for c in rules):
+            return "yes"
         if key not in self.asking:
             self.asking.add(key)
             d = Gtk.MessageDialog(transient_for=self, message_type=Gtk.MessageType.QUESTION, text="Allow this check?")
@@ -5780,8 +5788,6 @@ class Mosaic(Gtk.Window):
                         rules.append(command)
                     cur[root] = rules
                     self._save_allowed_checks(p_cur, cur)
-                    if self.strict_checks:
-                        self.once_allowed.add(key)
                     self.refresh_allow_ui()
                 elif r == Gtk.ResponseType.OK:
                     self.once_allowed.add(key)

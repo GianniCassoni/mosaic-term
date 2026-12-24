@@ -2,44 +2,11 @@
 from pathlib import Path
 
 import motion
+from smil import ERROR, Loop
 from style import num, prompt, rect, svg, text
 
-STEPS = round(motion.DURATION * 240)            # the curves are looked at this often ...
-TIMES = [n * motion.DURATION / STEPS for n in range(STEPS)] + [motion.DURATION]
-ERROR = 0.25                                    # ... and drawn with as few straight pieces as this many units allow
-
-
-def thin_out(values, error):
-    """Indexes of the samples to keep, so that straight lines between them stay within error of all samples."""
-    keep, stack = {0, len(values) - 1}, [(0, len(values) - 1)]
-    while stack:
-        a, b = stack.pop()
-        slope = (values[b] - values[a]) / (b - a)
-        off, worst = max(((abs(values[n] - values[a] - slope * (n - a)), n) for n in range(a + 1, b)), default=(0, 0))
-        if off > error:
-            keep.add(worst)
-            stack += [(a, worst), (worst, b)]
-    return sorted(keep)
-
-
-def timing(kept):
-    times = ";".join(f"{n / STEPS:.5f}".rstrip("0").rstrip(".").removeprefix("0") or "0" for n in kept)
-    return f'keyTimes="{times}" dur="{motion.DURATION:g}s" repeatCount="indefinite"'
-
-
-def animate(name, values, error=ERROR):
-    """One <animate>, or nothing if the value never changes."""
-    if max(values) - min(values) < 0.005:
-        return ""
-    kept = thin_out(values, error)
-    return f'<animate attributeName="{name}" values="{";".join(num(values[n]) for n in kept)}" {timing(kept)}/>'
-
-
-def transform(kind, points, error):
-    """The same for a transform with one or two numbers."""
-    kept = sorted(set().union(*(thin_out(values, error) for values in zip(*points))))
-    values = ";".join(" ".join(f"{v:.3f}".rstrip("0").rstrip(".") for v in points[n]) for n in kept)
-    return f'<animateTransform attributeName="transform" type="{kind}" values="{values}" {timing(kept)}/>'
+LOOP = Loop(motion.DURATION)
+animate, transform = LOOP.animate, LOOP.transform
 
 
 def unseen_still(track):
@@ -85,7 +52,7 @@ def draw_labels(pictures):
 
 
 def make_hero(folder):
-    pictures = [motion.frame(t) for t in TIMES]
+    pictures = [motion.frame(t) for t in LOOP.times]
     body = "\n".join(draw_rects(pictures) + [draw_prompt(pictures)] + draw_labels(pictures))
     desc = ("The logo and the word Mosaic. Its seven rectangles glide into a grid of six terminals, then into one planner with three workers, "
             "then into superMosaic: a planner, three team leads and nine workers. Then they return to the logo with the word Mosaic beside it.")

@@ -1,5 +1,6 @@
-"""mosaic.mp4 and mosaic.gif: the motion of hero.svg, drawn in plain Python and encoded by ffmpeg."""
+"""mosaic.mp4, mosaic.gif and orchestrator.mp4: the motion of the figures, drawn in plain Python and encoded by ffmpeg."""
 import concurrent.futures
+import contextlib
 import functools
 import math
 import os
@@ -8,6 +9,7 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
+from typing import Callable, NamedTuple
 
 import motion
 from style import INK, TILE
@@ -18,11 +20,20 @@ SHUTTER = .2      # motion blur: part of the frame time during which the picture
 FAST = 4            # pixels per frame; slower frames stay sharp
 STEP = 2.5          # pixels between two exposures at most, otherwise single copies would show
 PHASES = 4          # words are placed on quarter pixels
-LAST = {}           # the picture this process drew last
+LAST = {}           # the picture this process drew last, and the same without its marks
+
+
+class Film(NamedTuple):
+    """A choreography. frame(t) gives "rects", "prompt", "texts" and perhaps "marks"; it must be a function of a module, so that it can travel to the drawing processes."""
+    frame: Callable
+    width: float        # size of the picture in its own units
+    height: float
+    duration: float     # seconds; the end is the beginning again
 
 
 # ---------------------------------------------------------------- pixels
-# A frame is (bytearray of rgb24, width, height). A mask is (left, top, width, coverages 0..1), left and top as seen from its origin.
+# A frame is (bytearray of rgb24, width, height). A mask is a shape's coverage: ([(x, y, length) of fully covered runs], [(x, y, amount) of the
+# other pixels]), as seen from its origin.
 
 def rgb(color):
     return bytes.fromhex(color.lstrip("#"))
@@ -33,6 +44,12 @@ def mix(data, at, color, alpha):
         data[at + i] = round(data[at + i] + (color[i] - data[at + i]) * alpha)
 
 
+@functools.lru_cache(256)
+def blend_table(value, alpha):
+    """New level for each old one, when this one is blended over it."""
+    return bytes(round(old + (value - old) * alpha) for old in range(256))
+
+
 def run(data, start, end, color, alpha):
     """Blend one color over the bytes start..end of a row."""
     if end <= start:
@@ -41,8 +58,7 @@ def run(data, start, end, color, alpha):
         data[start:end] = color * ((end - start) // 3)
         return
     for i in range(3):
-        table = bytes(round(old + (color[i] - old) * alpha) for old in range(256))
-        data[start + i:end:3] = data[start + i:end:3].translate(table)
+        data[start + i:end:3] = data[start + i:end:3].translate(blend_table(color[i], alpha))
 
 
 def draw_rect(frame, x, y, w, h, r, color, alpha=1.0):
@@ -71,36 +87,129 @@ def draw_rect(frame, x, y, w, h, r, color, alpha=1.0):
                 mix(data, row + px * 3, color, amount * alpha)
 
 
+def pack(left, top, columns, cover):
+    """The mask of a box full of coverages 0..1."""
+    runs, edges = [], []
+    for start in range(0, len(cover), columns):
+        row, y, x = cover[start:start + columns], top + start // columns, 0
+        if not any(row):
+            continue
+        while x < columns:
+            if row[x] >= 1:
+                begin = x
+                while x < columns and row[x] >= 1:
+                    x += 1
+                runs.append((left + begin, y, x - begin))
+            else:
+                if row[x] > 0:
+                    edges.append((left + x, y, row[x]))
+                x += 1
+    return runs, edges
+
+
 def draw_mask(frame, mask, x, y, color, alpha):
     """Blend a mask with its origin at the whole pixel x, y."""
     data, width, height = frame
-    left, top, columns, cover = mask
-    for index, amount in enumerate(cover):
-        if amount:
-            row, column = divmod(index, columns)
-            px, py = x + left + column, y + top + row
-            if 0 <= px < width and 0 <= py < height:
-                mix(data, (py * width + px) * 3, color, amount * alpha)
+    runs, edges = mask
+    for left, row, length in runs:
+        if 0 <= y + row < height:
+            start = (y + row) * width
+            run(data, (start + max(0, x + left)) * 3, (start + min(width, x + left + length)) * 3, color, alpha)
+    red, green, blue = color
+    for left, row, amount in edges:
+        px, py = x + left, y + row
+        if 0 <= px < width and 0 <= py < height:
+            at, amount = (py * width + px) * 3, amount * alpha
+            a, b, c = data[at:at + 3]
+            data[at:at + 3] = round(a + (red - a) * amount), round(b + (green - b) * amount), round(c + (blue - c) * amount)
 
 
 def draw_prompt(frame, x, y, scale, cursor):
     """The `>` of style.prompt (three points, round ends) and its cursor bar."""
-    data, width, height = frame
-    color, half = rgb(INK), 2.5 * scale
-    points = [(x + a * scale, y + b * scale) for a, b in ((10, 12), (20, 21), (10, 30))]
+    points = tuple((x + a * scale, y + b * scale) for a, b in ((10, 12), (20, 21), (10, 30)))
+    draw_mask(frame, line_mask(points, 5 * scale), 0, 0, rgb(INK), 1)
+    draw_rect(frame, x + 24 * scale, y + 27 * scale, 16 * scale, 5 * scale, 2 * scale, rgb(INK), cursor)
 
-    def distance(px, py, a, b):
-        ax, ay, bx, by = *a, b[0] - a[0], b[1] - a[1]
-        along = min(1, max(0, ((px - ax) * bx + (py - ay) * by) / (bx * bx + by * by)))
-        return math.hypot(px - ax - along * bx, py - ay - along * by)
 
-    for py in range(max(0, int(points[0][1] - half - 1)), min(height, int(points[2][1] + half + 2))):
-        for px in range(max(0, int(points[0][0] - half - 1)), min(width, int(points[1][0] + half + 2))):
-            near = min(distance(px + .5, py + .5, points[0], points[1]), distance(px + .5, py + .5, points[1], points[2]))
-            amount = min(1, half + .5 - near)
-            if amount > 0:
-                mix(data, (py * width + px) * 3, color, amount)
-    draw_rect(frame, x + 24 * scale, y + 27 * scale, 16 * scale, 5 * scale, 2 * scale, color, cursor)
+# ---------------------------------------------------------------- marks
+# Small shapes on top of the picture. Lines and areas become one mask each, so that opacity never shows where parts of them meet.
+
+@functools.lru_cache(32)                               # what rests is drawn again and again while something else moves
+def line_mask(points, width):
+    """Coverage of a line through the points (pixels), with round ends and corners."""
+    half, points = width / 2, points if len(points) > 1 else points * 2
+    reach, full = half + .5, min(1, width)              # a line thinner than a pixel never covers one completely
+    left, top = (math.floor(min(p[i] for p in points) - reach) for i in (0, 1))
+    columns, rows = (math.ceil(max(p[i] for p in points) + reach) - low for i, low in ((0, left), (1, top)))
+    cover = [0] * (columns * rows)
+    for (ax, ay), (bx, by) in zip(points, points[1:]):
+        dx, dy = bx - ax, by - ay
+        square = dx * dx + dy * dy
+        for py in range(math.floor(min(ay, by) - reach), math.ceil(max(ay, by) + reach)):
+            low, high, cy = min(ax, bx) - reach, max(ax, bx) + reach, py + .5
+            if abs(dy) > .001:                          # only the part of this row that is close to the segment
+                middle, side = ax + (cy - ay) * dx / dy, reach * math.sqrt(square) / abs(dy)
+                low, high = max(low, middle - side), min(high, middle + side)
+            row = (py - top) * columns - left
+            for px in range(math.floor(low), math.ceil(high)):
+                cx = px + .5
+                along = min(1, max(0, ((cx - ax) * dx + (cy - ay) * dy) / square)) if square else 0
+                amount = min(full, reach - math.hypot(cx - ax - along * dx, cy - ay - along * dy))
+                if amount > cover[row + px]:
+                    cover[row + px] = amount
+    return pack(left, top, columns, cover)
+
+
+@functools.lru_cache(32)
+def area_mask(points):
+    """Exact coverage of a polygon (pixels) whose edges do not cross.
+
+    Every edge adds, row by row, what it changes from one pixel to the next; the running sum of a row is the coverage."""
+    left, top = (math.floor(min(p[i] for p in points)) for i in (0, 1))
+    columns, rows = (math.ceil(max(p[i] for p in points)) - low + 2 for i, low in ((0, left), (1, top)))
+    change = [0.0] * (columns * rows)
+    for (ax, ay), (bx, by) in zip(points, (*points[1:], points[0])):
+        if ay == by:
+            continue
+        sign, slope = 1 if by > ay else -1, (bx - ax) / (by - ay)
+        first, last = min(ay, by), max(ay, by)
+        for py in range(math.floor(first), math.ceil(last)):
+            y1, y2 = max(py, first), min(py + 1, last)
+            x1, x2 = sorted(ax + (y - ay) * slope - left for y in (y1, y2))
+            height, row, done = sign * (y2 - y1), (py - top) * columns, 0
+            start = max(0, math.floor(x1))
+            for px in range(start, max(start + 1, math.ceil(x2))):
+                # mean over the edge's height of the part of this pixel that lies right of the edge
+                if x2 - x1 < 1e-9:
+                    part = px + 1 - x1
+                else:
+                    a, b = max(x1, px), min(x2, px + 1)
+                    part = ((b - a) * (px + 1 - (a + b) / 2) + max(0, a - x1)) / (x2 - x1)
+                change[row + px] += height * (part - done)
+                done = part
+            change[row + max(start + 1, math.ceil(x2))] += height * (1 - done)
+    cover = []
+    for row in range(rows):
+        total = 0
+        for amount in change[row * columns:(row + 1) * columns]:
+            total += amount
+            cover.append(min(1, abs(total)) if abs(total) > 1e-6 else 0)
+    return pack(left, top, columns, cover)
+
+
+def draw_mark(frame, mark, scale, top):
+    color, alpha = rgb(mark["color"]), min(1, mark["opacity"])
+    if alpha <= .002:
+        return
+    if mark["kind"] == "bar":
+        draw_rect(frame, mark["x"] * scale, top + mark["y"] * scale, mark["w"] * scale, mark["h"] * scale, mark["r"] * scale, color, alpha)
+        return
+    points = tuple((x * scale, top + y * scale) for x, y in mark["points"])
+    if mark["kind"] == "line":
+        if points and mark["width"] > 0:
+            draw_mask(frame, line_mask(points, mark["width"] * scale), 0, 0, color, alpha)
+    elif len(points) > 2:                               # "area"
+        draw_mask(frame, area_mask(points), 0, 0, color, alpha)
 
 
 # ---------------------------------------------------------------- text
@@ -148,7 +257,7 @@ def text_mask(words, size, weight, stretch, across, down):
                   "-scale", f"{columns}x{rows}!", "-colorspace", "Gray", "-depth", 8, "gray:-")
     if len(grey) != columns * rows or not any(grey):
         raise RuntimeError(f"ImageMagick could not draw the words {words!r}")
-    return -pad, -2 * pad, columns, [level / 255 for level in grey]
+    return pack(-pad, -2 * pad, columns, [level / 255 for level in grey])
 
 
 def draw_text(frame, item, scale, top):
@@ -166,30 +275,38 @@ def draw_text(frame, item, scale, top):
 
 # ---------------------------------------------------------------- frames
 
-def draw(t, width, height):
-    """The picture at second t: background to the edges, the 1200 wide picture scaled to full width and centered."""
-    scale, top = width / motion.WIDTH, (height - motion.HEIGHT * width / motion.WIDTH) / 2
-    picture = motion.frame(t, film=True)
-    key = (repr(picture), width, height)
+def draw(film, t, width, height):
+    """The picture at second t: background to the edges, the film's own picture scaled to full width and centered."""
+    scale, top = width / film.width, (height - film.height * width / film.width) / 2
+    picture = film.frame(t)
+    marks = [mark for mark in picture.get("marks", ()) if mark["opacity"] > .002]
+    base = (repr([picture[part] for part in ("rects", "prompt", "texts")]), width, height, top)
+    key = (*base, repr(marks))
     if key in LAST:                                     # at rest many frames are the same
         return LAST[key]
-    data = bytearray(rgb(TILE) * (width * height))
+    below = LAST.get(base)                              # often only the marks move
+    data = bytearray(below or rgb(TILE) * (width * height))
     frame = (data, width, height)
-    for r in picture["rects"]:
-        draw_rect(frame, r["x"] * scale, top + r["y"] * scale, r["w"] * scale, r["h"] * scale, r["r"] * scale, rgb(r["color"]), r["opacity"])
-    p = picture["prompt"]
-    draw_prompt(frame, p["x"] * scale, top + p["y"] * scale, p["scale"] * scale, p["cursor_opacity"])
-    for item in picture["texts"]:
-        if item["opacity"] > .002:
-            draw_text(frame, item, scale, top)
+    if not below:
+        for r in picture["rects"]:
+            draw_rect(frame, r["x"] * scale, top + r["y"] * scale, r["w"] * scale, r["h"] * scale, r["r"] * scale, rgb(r["color"]), r["opacity"])
+        p = picture["prompt"]
+        draw_prompt(frame, p["x"] * scale, top + p["y"] * scale, p["scale"] * scale, p["cursor_opacity"])
+        for item in picture["texts"]:
+            if item["opacity"] > .002:
+                draw_text(frame, item, scale, top)
+        below = bytes(data)
+    for mark in marks:
+        draw_mark(frame, mark, scale, top)
     LAST.clear()
-    LAST[key] = bytes(data)
+    LAST[base] = below
+    LAST[key] = bytes(data) if marks else below
     return LAST[key]
 
 
-def places(t):
+def places(film, t):
     """All edges that can be seen at second t: name -> coordinates."""
-    picture = motion.frame(t, film=True)
+    picture = film.frame(t)
     p = picture["prompt"]
     found = {"prompt": (p["x"], p["y"], p["x"] + 40 * p["scale"], p["y"] + 32 * p["scale"])}
     for r in picture["rects"]:
@@ -198,13 +315,22 @@ def places(t):
     for n, item in enumerate(picture["texts"]):
         if item["opacity"] > .002:
             found[n] = (item["x"], item["y"])
+    for mark in picture.get("marks", ()):
+        if mark["opacity"] > .002:
+            if mark["kind"] not in ("bar", "line", "area"):
+                raise RuntimeError(f"unknown kind of mark: {mark['kind']!r}")
+            if mark["kind"] == "bar":
+                edges = (mark["x"], mark["y"], mark["x"] + mark["w"], mark["y"] + mark["h"])
+            else:
+                edges = [value for point in mark["points"] for value in point]
+            found["mark", mark["id"], len(edges)] = edges       # a line that gets more points cannot be compared
     return found
 
 
-def exposures(t, fps, scale):
+def exposures(film, t, fps, scale):
     """The moments whose average is the frame at second t: one, or 8, 16, 32 when something moves fast."""
     shutter = SHUTTER / fps
-    before, after = places(t - shutter / 2), places(t + shutter / 2)
+    before, after = places(film, t - shutter / 2), places(film, t + shutter / 2)
     way = scale * max(abs(a - b) for name in before.keys() & after.keys() for a, b in zip(before[name], after[name]))
     if way <= FAST * SHUTTER:
         return [t]
@@ -214,14 +340,14 @@ def exposures(t, fps, scale):
     return [t + shutter * ((n + .5) / count - .5) for n in range(count)]
 
 
-def average(times, width, height, up=False):
+def average(film, times, width, height, up=False):
     """Mean of the pictures at these moments (1, 2, 4, 8 ... of them), as one large number with a byte per color value.
 
     Two pictures at a time, all bytes at once: a + b = 2 (a & b) + (a ^ b). Half values go up and down in turn."""
     if len(times) == 1:
-        return int.from_bytes(draw(times[0], width, height), "little")
+        return int.from_bytes(draw(film, times[0], width, height), "little")
     half = len(times) // 2
-    a, b = average(times[:half], width, height, not up), average(times[half:], width, height, not up)
+    a, b = average(film, times[:half], width, height, not up), average(film, times[half:], width, height, not up)
     if a == b:
         return a
     rest = ((a ^ b) & even_bytes(width * height * 3)) >> 1
@@ -235,19 +361,19 @@ def even_bytes(count):
 
 def draw_frame(job):
     """One frame as raw rgb24, with motion blur where something moves fast."""
-    t, fps, width, height = job
-    times = exposures(t, fps, width / motion.WIDTH)
+    film, t, fps, width, height = job
+    times = exposures(film, t, fps, width / film.width)
     if len(times) == 1:
-        return draw(t, width, height)
-    return average(times, width, height).to_bytes(width * height * 3, "little")
+        return draw(film, t, width, height)
+    return average(film, times, width, height).to_bytes(width * height * 3, "little")
 
 
 # ---------------------------------------------------------------- files
 
-def encode(pool, width, height, fps, options, target):
+def encode(pool, film, width, height, fps, options, target):
     """Draw all frames and write the file; it appears under its name only when it is complete."""
-    count = round(motion.DURATION * fps)                # frame `count` would be frame 0 again: an exact loop
-    jobs = [(i * motion.DURATION / count, fps, width, height) for i in range(count)]
+    count = round(film.duration * fps)                # frame `count` would be frame 0 again: an exact loop
+    jobs = [(film, i * film.duration / count, fps, width, height) for i in range(count)]
     part = target.with_name(f".{target.stem}.{os.getpid()}.part{target.suffix}")
     command = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", str(fps), "-i", "-",
                *options, str(part)]
@@ -269,7 +395,9 @@ def encode(pool, width, height, fps, options, target):
         part.unlink(missing_ok=True)
 
 
-def make_film(folder):
+@contextlib.contextmanager
+def drawing_processes():
+    """The pool that draws; whatever goes wrong ends in one clear line and leaves no process behind."""
     missing = [name for tool, name in (("ffmpeg", "ffmpeg"), ("convert", "ImageMagick (convert)")) if not shutil.which(tool)]
     if missing:
         sys.exit(f"film: please install {' and '.join(missing)}")
@@ -278,15 +406,37 @@ def make_film(folder):
     pool = concurrent.futures.ProcessPoolExecutor(min(PROCESSES, os.cpu_count() or 1), None, signal.signal, (signal.SIGTERM, signal.SIG_DFL))
     try:
         text_width("Mosaic", 20, 500)                   # fails at once if there is no font or ImageMagick does not work
-        encode(pool, 1920, 1080, 30, [
-            "-vf", "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int+full_chroma_inp,format=yuv420p",
-            "-c:v", "libx264", "-crf", "16", "-preset", "slow", "-colorspace", "bt709", "-color_primaries", "bt709",
-            "-color_trc", "bt709", "-movflags", "+faststart"], Path(folder, "mosaic.mp4"))
-        encode(pool, 800, 450, 20, [
-            "-filter_complex", "split[a][b];[a]palettegen=stats_mode=full[p];[b][p]paletteuse=dither=none:diff_mode=rectangle",
-            "-loop", "0"], Path(folder, "mosaic.gif"))
+        yield pool
     except RuntimeError as error:
         sys.exit(f"film: {error}")
     finally:
         pool.shutdown(cancel_futures=True)
         signal.signal(signal.SIGTERM, before)
+
+
+def write_mp4(pool, film, target):
+    encode(pool, film, 1920, 1080, 30, [
+        "-vf", "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int+full_chroma_inp,format=yuv420p",
+        "-c:v", "libx264", "-crf", "16", "-preset", "slow", "-colorspace", "bt709", "-color_primaries", "bt709",
+        "-color_trc", "bt709", "-movflags", "+faststart"], target)
+
+
+def write_gif(pool, film, target):
+    encode(pool, film, 800, 450, 20, [
+        "-filter_complex", "split[a][b];[a]palettegen=stats_mode=full[p];[b][p]paletteuse=dither=none:diff_mode=rectangle",
+        "-loop", "0"], target)
+
+
+def make_film(folder):
+    film = Film(functools.partial(motion.frame, film=True), motion.WIDTH, motion.HEIGHT, motion.DURATION)
+    with drawing_processes() as pool:
+        write_mp4(pool, film, Path(folder, "mosaic.mp4"))
+        write_gif(pool, film, Path(folder, "mosaic.gif"))
+
+
+def make_orchestrator_film(folder):
+    import orchestrator                                 # before the pool starts, so that its processes know it
+
+    film = Film(functools.partial(orchestrator.frame, film=True), orchestrator.WIDTH, orchestrator.HEIGHT, orchestrator.FILM_DURATION)
+    with drawing_processes() as pool:
+        write_mp4(pool, film, Path(folder, "orchestrator.mp4"))
