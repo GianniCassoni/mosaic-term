@@ -1,0 +1,17 @@
+# One orchestrator and its executors.
+# `llm` is used by  mosaic orchestrator ~/project ; add a tool to choose: claude, codex, agy or empty.
+# A pane may also have its own `command:`.
+name: Orchestrator
+icon: agents
+theme: orchestrator
+llm: claude
+layout:
+  split: columns
+  sizes: [45, 55]
+  panes:
+    - {name: orchestrator, role: lead, team: 1}
+    - split: rows
+      panes:
+        - {name: executor 1, role: exec, team: 1}
+        - {name: executor 2, role: exec, team: 1}
+        - {name: executor 3, role: exec, team: 1}

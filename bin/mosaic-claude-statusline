@@ -1,0 +1,36 @@
+#!/usr/bin/env python3
+"""Claude Code status line: shows the 5-hour / weekly limits and saves them for Mosaic's usage bar.
+
+Claude Code passes session info as JSON on stdin; `rate_limits` is present for Pro/Max plans
+after the first reply of a session. Enable it in ~/.claude/settings.json with:
+  "statusLine": {"type": "command", "command": "~/.local/bin/mosaic-claude-statusline"}
+"""
+import json
+import os
+import sys
+import tempfile
+
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    data = {}
+rl = data.get("rate_limits") or {}
+out = {}
+for key, win in (("five_hour", "5h"), ("seven_day", "week")):
+    w = rl.get(key) or {}
+    if "used_percentage" in w:
+        out[win] = [float(w["used_percentage"]), w.get("resets_at")]
+if out:
+    path = os.path.expanduser("~/.cache/mosaic-term/claude-usage.json")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+    with os.fdopen(fd, "w") as f:
+        json.dump(out, f)
+    os.replace(tmp, path)
+model = (data.get("model") or {}).get("display_name", "")
+parts = [model] if model else []
+if "5h" in out:
+    parts.append(f"5h {out['5h'][0]:.0f}%")
+if "week" in out:
+    parts.append(f"week {out['week'][0]:.0f}%")
+print(" · ".join(parts))

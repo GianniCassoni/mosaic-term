@@ -1,0 +1,29 @@
+# Python bytecode and caches
+__pycache__/
+*.pyc
+*.pyo
+
+# Editor swaps and backup files
+*.swp
+*~
+
+# OS metadata
+.DS_Store
+Thumbs.db
+
+# Secrets and local credentials
+.env
+.env.*
+*.key
+*.pem
+*secret*
+
+# Mosaic local runtime state and backups
+.tasks/
+.mosaic/
+backups/
+*.bak
+*.bak-*
+sessions/
+allowed-checks.json
+claude-hooks.json

@@ -1,0 +1,38 @@
+# superMosaic whose hyper orchestrator thinks with you on a live board (board.md).
+# `llm` is used by  mosaic blackboard ~/project ; add a tool to choose: claude, codex, agy or empty.
+# A pane may also have its own `command:`.
+name: Blackboard
+icon: board
+theme: board
+llm: claude
+layout:
+  split: columns
+  sizes: [46, 54]
+  panes:
+    - split: rows
+      sizes: [60, 40]
+      panes:
+        - {name: board, role: board, view: board, board: board.md}
+        - {name: hyper, role: hyper}
+    - split: rows
+      panes:
+        - team: 1
+          split: columns
+          sizes: [62, 38]
+          panes:
+            - {name: lead 1, role: lead, team: 1}
+            - split: rows
+              panes:
+                - {name: ex 1.1, role: exec, team: 1}
+                - {name: ex 1.2, role: exec, team: 1}
+                - {name: ex 1.3, role: exec, team: 1}
+        - team: 2
+          split: columns
+          sizes: [62, 38]
+          panes:
+            - {name: lead 2, role: lead, team: 2}
+            - split: rows
+              panes:
+                - {name: ex 2.1, role: exec, team: 2}
+                - {name: ex 2.2, role: exec, team: 2}
+                - {name: ex 2.3, role: exec, team: 2}

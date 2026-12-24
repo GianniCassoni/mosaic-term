@@ -1,0 +1,16 @@
+# Writing a paper: the agent on the left, the PDF on the right, a compile bar on top.
+#   mosaic paper ~/my-paper
+# The main .tex file is found by itself; choose another in the bar, or set  tex: main.tex
+# The button in the PDF pane's title bar shows a terminal behind it.
+name: paper
+icon: paper
+layout:
+  split: columns
+  sizes: [48, 52]
+  panes:
+    - name: writing
+      color: clay
+      command: claude
+    - name: pdf
+      color: steel
+      view: pdf
