@@ -270,7 +270,7 @@ class Unreadable(Case):
             db.execute("SELECT * FROM steps")                   # nobody can read it now
         begin = time.monotonic()
         self.assertEqual(used(talk), UNKNOWN)
-        self.assertLess(time.monotonic() - begin, 3)
+        self.assertLess(time.monotonic() - begin, 8 if sys.platform == "darwin" else 3)     # GitHub's Mac sleeps 3 times too long
         talk.close()
         self.assertEqual(used(talk), only(107))
 
@@ -389,16 +389,24 @@ class Untouched(Case):
 
     def test_it_is_closed_again(self):
         def handles():
-            found = []
-            for fd in os.listdir("/proc/self/fd"):
+            """The files of this conversation that this process holds open."""
+            files = {}
+            for folder, _folders, names in os.walk(HOME):
+                for name in names:
+                    if talk.id in name:
+                        found = os.stat(os.path.join(folder, name))
+                        files[found.st_dev, found.st_ino] = name
+            here = []
+            for fd in range(256):
                 with contextlib.suppress(OSError):
-                    found.append(os.readlink("/proc/self/fd/" + fd))
-            return sorted(n for n in found if talk.id in n)
+                    here.append(os.fstat(fd))
+            return sorted(files[f.st_dev, f.st_ino] for f in here if (f.st_dev, f.st_ino) in files)
         for spoil in (False, True):
             talk = self.talk()
             talk.call(T + 1, new=100)
             if spoil:
                 talk.db.execute("DROP TABLE steps")
+            self.assertTrue(handles())                          # the fake agent's own
             talk.close()
             used(talk)
             self.assertEqual(handles(), [])

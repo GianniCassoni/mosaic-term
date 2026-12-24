@@ -1,0 +1,309 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ubuntu:
+    name: Ubuntu (GTK 3 + VTE)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-vte-2.91 python3-yaml xvfb
+
+      - name: Syntax checks
+        run: |
+          python3 -c "import ast; [ast.parse(open('bin/'+f).read()) for f in ('mosaic-term','mosaic-signal','mosaic-claude-statusline')]"
+          bash -n install.sh
+
+      - name: Privacy check
+        run: |
+          ! grep -rnE '/home/[a-z]' . --exclude-dir=.git --exclude-dir=__pycache__
+
+      - name: Run unit tests
+        run: |
+          if [ -d tests ]; then
+            bash .github/scripts/run-tests.sh python3 xvfb-run -a
+          else
+            echo "::notice::No tests/ directory found; skipping unit tests."
+          fi
+
+      - name: Test installer in temporary HOME (fresh + no-overwrite)
+        if: ${{ !cancelled() }}
+        run: |
+          TMPHOME="$(mktemp -d)"
+          trap 'rm -rf "$TMPHOME"' EXIT
+          HOME="$TMPHOME" bash ./install.sh
+          for prog in mosaic-term mosaic-signal mosaic-claude-statusline; do
+            test -x "$TMPHOME/.local/bin/$prog"
+          done
+          test -L "$TMPHOME/.local/bin/mosaic"
+          test -f "$TMPHOME/.local/share/icons/hicolor/scalable/apps/mosaic-term.svg"
+          test -f "$TMPHOME/.local/share/applications/mosaic-term.desktop"
+          test -f "$TMPHOME/.config/mosaic-term/executor.md"
+          test -f "$TMPHOME/.config/mosaic-term/layouts/orchestrator.yaml"
+          printf '\n# keep-me\n' >> "$TMPHOME/.config/mosaic-term/executor.md"
+          HOME="$TMPHOME" bash ./install.sh
+          grep -qx '# keep-me' "$TMPHOME/.config/mosaic-term/executor.md"
+
+      - name: Headless GTK/VTE import and startup smoke test
+        if: ${{ !cancelled() }}
+        run: |
+          python3 - <<'PY'
+          import gi
+          gi.require_version("Gtk", "3.0")
+          gi.require_version("Vte", "2.91")
+          from gi.repository import Gtk, Vte
+          import cairo
+          import yaml
+          print("imports ok:", Gtk._version, Vte._version, cairo.version, yaml.__version__)
+          PY
+          python3 bin/mosaic-term --help >/dev/null
+          TMPHOME="$(mktemp -d)"
+          trap 'rm -rf "$TMPHOME"' EXIT
+          mkdir -p -m 700 "$TMPHOME/.config" "$TMPHOME/.cache" "$TMPHOME/.local/share" "$TMPHOME/run"
+          set +e
+          HOME="$TMPHOME" \
+          XDG_CONFIG_HOME="$TMPHOME/.config" \
+          XDG_CACHE_HOME="$TMPHOME/.cache" \
+          XDG_DATA_HOME="$TMPHOME/.local/share" \
+          XDG_RUNTIME_DIR="$TMPHOME/run" \
+          NO_AT_BRIDGE=1 \
+            timeout 4 xvfb-run -a python3 bin/mosaic-term 1 "$TMPHOME"
+          rc=$?
+          set -e
+          if [ "$rc" -ne 124 ]; then
+            echo "mosaic-term exited unexpectedly with code $rc (expected timeout 124)" >&2
+            exit 1
+          fi
+
+  macos:
+    name: macOS (Homebrew GTK 3 + VTE)
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Homebrew GTK/VTE stack and PyYAML
+        run: |
+          # PyYAML formula was removed from homebrew/core; install via Homebrew python3 pip.
+          brew install gtk+3 vte3 pygobject3
+          BREW_PREFIX="$(brew --prefix)"
+          "$BREW_PREFIX/bin/python3" -m pip install --break-system-packages PyYAML
+
+      - name: Verify Python GI, GTK, VTE, cairo, and yaml imports
+        run: |
+          BREW_PREFIX="$(brew --prefix)"
+          export GI_TYPELIB_PATH="$BREW_PREFIX/lib/girepository-1.0${GI_TYPELIB_PATH:+:$GI_TYPELIB_PATH}"
+          export DYLD_LIBRARY_PATH="$BREW_PREFIX/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+          "$BREW_PREFIX/bin/python3" - <<'PY'
+          import gi
+          gi.require_version("Gtk", "3.0")
+          gi.require_version("Vte", "2.91")
+          from gi.repository import Gtk, Vte
+          import cairo
+          import yaml
+          print("imports ok:", Gtk._version, Vte._version, cairo.version, yaml.__version__)
+          PY
+
+      - name: Syntax checks
+        run: |
+          BREW_PREFIX="$(brew --prefix)"
+          "$BREW_PREFIX/bin/python3" -c "import ast; [ast.parse(open('bin/'+f).read()) for f in ('mosaic-term','mosaic-signal','mosaic-claude-statusline')]"
+          bash -n install-macos.sh
+
+      - name: Run unit tests
+        run: |
+          BREW_PREFIX="$(brew --prefix)"
+          export GI_TYPELIB_PATH="$BREW_PREFIX/lib/girepository-1.0${GI_TYPELIB_PATH:+:$GI_TYPELIB_PATH}"
+          export DYLD_LIBRARY_PATH="$BREW_PREFIX/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+          if [ -d tests ]; then
+            bash .github/scripts/run-tests.sh "$BREW_PREFIX/bin/python3"
+          else
+            echo "::notice::No tests/ directory found; skipping unit tests."
+          fi
+
+      - name: Test macOS installer in temporary HOME (fresh + no-overwrite)
+        if: ${{ !cancelled() }}
+        run: |
+          BREW_PREFIX="$(brew --prefix)"
+          export PATH="$BREW_PREFIX/bin:$PATH"
+          export GI_TYPELIB_PATH="$BREW_PREFIX/lib/girepository-1.0${GI_TYPELIB_PATH:+:$GI_TYPELIB_PATH}"
+          export DYLD_LIBRARY_PATH="$BREW_PREFIX/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+          TMPHOME="$(mktemp -d)"
+          trap 'rm -rf "$TMPHOME"' EXIT
+          HOME="$TMPHOME" bash ./install-macos.sh
+          for prog in mosaic-term mosaic-signal mosaic-claude-statusline; do
+            test -x "$TMPHOME/.local/bin/$prog"
+          done
+          test -L "$TMPHOME/.local/bin/mosaic"
+          test -f "$TMPHOME/.config/mosaic-term/executor.md"
+          test -f "$TMPHOME/.config/mosaic-term/layouts/orchestrator.yaml"
+          printf '\n# keep-me\n' >> "$TMPHOME/.config/mosaic-term/executor.md"
+          HOME="$TMPHOME" bash ./install-macos.sh
+          grep -qx '# keep-me' "$TMPHOME/.config/mosaic-term/executor.md"
+
+      - name: CLI help and brief startup check
+        if: ${{ !cancelled() }}
+        run: |
+          BREW_PREFIX="$(brew --prefix)"
+          export GI_TYPELIB_PATH="$BREW_PREFIX/lib/girepository-1.0${GI_TYPELIB_PATH:+:$GI_TYPELIB_PATH}"
+          export DYLD_LIBRARY_PATH="$BREW_PREFIX/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+          "$BREW_PREFIX/bin/python3" bin/mosaic-term --help >/dev/null
+          SESSION_TYPE="$(launchctl managername 2>/dev/null || true)"
+          if [ "$SESSION_TYPE" != "Aqua" ]; then
+            MSG="NOT TESTED: macOS runner has no Aqua window session (managername=${SESSION_TYPE:-unknown}); GUI startup skipped"
+            echo "::warning::$MSG"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              echo "- **macOS GUI startup**: $MSG" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            exit 0
+          fi
+          "$BREW_PREFIX/bin/python3" - <<'PY'
+          import os, subprocess, sys, tempfile
+          with tempfile.TemporaryDirectory() as tmp:
+              env = os.environ.copy()
+              env.update({
+                  "HOME": tmp,
+                  "XDG_CONFIG_HOME": os.path.join(tmp, ".config"),
+                  "XDG_CACHE_HOME": os.path.join(tmp, ".cache"),
+                  "XDG_DATA_HOME": os.path.join(tmp, ".local", "share"),
+                  "XDG_RUNTIME_DIR": os.path.join(tmp, "run"),
+              })
+              for k in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR"):
+                  os.makedirs(env[k], mode=0o700, exist_ok=True)
+              try:
+                  res = subprocess.run(
+                      [sys.executable, "bin/mosaic-term", "1", tmp],
+                      env=env,
+                      timeout=4,
+                      capture_output=True,
+                      text=True,
+                  )
+              except subprocess.TimeoutExpired:
+                  print("macOS startup check kept running for 4s (OK)")
+                  raise SystemExit(0)
+              print(f"macOS startup failed: exited early with code {res.returncode}", file=sys.stderr)
+              if res.stdout:
+                  print("--- stdout ---\n" + res.stdout, file=sys.stderr)
+              if res.stderr:
+                  print("--- stderr ---\n" + res.stderr, file=sys.stderr)
+              raise SystemExit(1)
+          PY
+
+  windows:
+    name: Windows (PowerShell + WSL check)
+    runs-on: windows-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: PowerShell syntax check
+        run: |
+          $path = (Resolve-Path 'install-windows.ps1' -ErrorAction Stop).Path
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
+          if ($errors.Count -gt 0) {
+            foreach ($err in $errors) {
+              Write-Error "Parse error at line $($err.Extent.StartLineNumber): $($err.Message)"
+            }
+            exit 1
+          }
+          Write-Host 'PowerShell syntax OK.'
+
+      - name: PSScriptAnalyzer check
+        run: |
+          if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer)) {
+            Install-Module -Name PSScriptAnalyzer -Scope CurrentUser -Force -SkipPublisherCheck
+          }
+          $results = Invoke-ScriptAnalyzer -Path 'install-windows.ps1' -Severity Error,Warning
+          if ($results) {
+            $results | Format-Table -AutoSize
+            $errors = @($results | Where-Object { $_.Severity -eq 'Error' })
+            if ($errors.Count -gt 0) {
+              Write-Error "PSScriptAnalyzer reported $($errors.Count) error(s)."
+              exit 1
+            }
+            Write-Host "::warning::PSScriptAnalyzer reported $($results.Count) warning(s)."
+          } else {
+            Write-Host 'PSScriptAnalyzer: 0 errors, 0 warnings.'
+          }
+
+      - name: Guarded WSL availability and isolated installer check
+        run: |
+          # GitHub docs state nested virtualization on hosted runners is experimental / not officially supported:
+          # https://docs.github.com/en/actions/reference/runners/github-hosted-runners
+          function Report-WslNotTested {
+            param([string]$Reason)
+            $msg = "NOT TESTED: WSL installation was NOT tested ($Reason)"
+            Write-Host "::warning::$msg"
+            if ($env:GITHUB_STEP_SUMMARY) {
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- **Windows WSL install test**: $msg"
+            }
+          }
+          if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
+            Report-WslNotTested 'wsl.exe unavailable on hosted runner'
+            exit 0
+          }
+          & wsl.exe --status *> $null
+          if ($LASTEXITCODE -ne 0) {
+            Report-WslNotTested "WSL 2 unavailable on hosted runner (wsl --status exit $LASTEXITCODE)"
+            exit 0
+          }
+          $rawDistros = & wsl.exe -l -q 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            Report-WslNotTested "unable to list WSL distros (exit $LASTEXITCODE)"
+            exit 0
+          }
+          $distros = @($rawDistros | ForEach-Object { ($_ -replace "`0", '').Trim() } | Where-Object { $_ })
+          $ubuntuDistro = $distros | Where-Object { $_ -match '^Ubuntu' } | Select-Object -First 1
+          if (-not $ubuntuDistro) {
+            Report-WslNotTested 'Ubuntu distro not installed on hosted runner'
+            exit 0
+          }
+          Write-Host "WSL Ubuntu distro found: $ubuntuDistro — running isolated temp-HOME install.sh test."
+          $repoWin = (Get-Location).Path
+          $wslScript = @'
+          set -euo pipefail
+          REPO_DIR="$(wslpath -u "$1")"
+          TMPHOME="$(mktemp -d)"
+          trap 'rm -rf "$TMPHOME"' EXIT
+          cd "$REPO_DIR"
+          HOME="$TMPHOME" bash ./install.sh
+          for prog in mosaic-term mosaic-signal mosaic-claude-statusline; do
+            test -x "$TMPHOME/.local/bin/$prog"
+          done
+          test -L "$TMPHOME/.local/bin/mosaic"
+          test -f "$TMPHOME/.config/mosaic-term/executor.md"
+          test -f "$TMPHOME/.config/mosaic-term/layouts/orchestrator.yaml"
+          printf '\n# keep-me\n' >> "$TMPHOME/.config/mosaic-term/executor.md"
+          HOME="$TMPHOME" bash ./install.sh
+          grep -qx '# keep-me' "$TMPHOME/.config/mosaic-term/executor.md"
+          echo "WSL temp-HOME double install OK"
+          '@ -replace "`r`n", "`n"
+          $wslScript | & wsl.exe -d $ubuntuDistro --exec /bin/bash -s -- $repoWin
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "WSL isolated install.sh test failed (exit $LASTEXITCODE)."
+            exit 1
+          }

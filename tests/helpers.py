@@ -2,7 +2,7 @@
 
 Nothing here opens a window, starts an agent or touches your own files: HOME and all runtime folders are temporary,
 and they are set before the program is loaded, because it fixes its paths while it loads.
-MOSAIC_PROGRAM=/some/copy tests another copy of the program.
+MOSAIC_PROGRAM=/some/copy tests another copy of the program, MOSAIC_PRETEND_MAC=1 lets it think that it runs on a Mac (see fake_mac.py).
 """
 import ast
 import atexit
@@ -47,10 +47,14 @@ with contextlib.suppress(OSError):
 from fake_agy import AgyTalk  # noqa: E402
 
 # ---------------------------------------------------------------- clean environment
+MAC, PRETEND = sys.platform == "darwin", sys.platform == "linux" and bool(os.environ.get("MOSAIC_PRETEND_MAC"))
 TEMP = os.path.realpath(tempfile.mkdtemp(prefix="mosaic-tests-"))
+if len(os.fsencode(TEMP)) > 60:                 # a Mac's /var/folders/... : a socket below it would have too long a name (104 bytes),
+    os.rmdir(TEMP)                              # and the program would go to the real /tmp/mosaic-term-<user>
+    TEMP = os.path.realpath(tempfile.mkdtemp(prefix="mosaic-tests-", dir="/tmp"))
 atexit.register(shutil.rmtree, TEMP, ignore_errors=True)
 HOME = os.path.join(TEMP, "home")
-for _name in [n for n in os.environ if n.startswith(("MOSAIC", "GIT_")) and n != "MOSAIC_PROGRAM"]:
+for _name in [n for n in os.environ if n.startswith(("MOSAIC", "GIT_")) and n not in ("MOSAIC_PROGRAM", "MOSAIC_PRETEND_MAC")]:
     del os.environ[_name]
 for _name, _folder in (("HOME", HOME), ("XDG_CONFIG_HOME", HOME + "/.config"), ("XDG_CACHE_HOME", HOME + "/.cache"),
                        ("XDG_DATA_HOME", HOME + "/.local/share"), ("XDG_RUNTIME_DIR", os.path.join(TEMP, "run"))):
@@ -75,6 +79,9 @@ def load_program():
 
 
 mosaic = load_program()
+if PRETEND:
+    from fake_mac import Mac
+    Mac(mosaic).__enter__()                     # until the end
 
 
 # ---------------------------------------------------------------- time
@@ -91,7 +98,7 @@ class Clock:
 
     def sleep(self, seconds):
         self.now += seconds
-        time.sleep(0.005)                       # real checks run in real time: let them
+        time.sleep(min(seconds, 0.05) if MAC or PRETEND else 0.005)       # real checks run in real time: let them. A Mac's start more slowly
 
     def __getattr__(self, name):
         return getattr(time, name)

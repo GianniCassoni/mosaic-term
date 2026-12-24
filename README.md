@@ -4,7 +4,7 @@
 
 <p align="center">A tiled terminal grid for Linux that organizes AI coding agents into structured teams with task files, automated checks, and shared notes.</p>
 
-<p align="center">Linux · GTK 3 + VTE · Python 3 · Works with Claude Code, Codex, and Antigravity</p>
+<p align="center">Linux · macOS and Windows (WSL) experimental · GTK 3 + VTE · Python 3 · Works with Claude Code, Codex, and Antigravity</p>
 
 ---
 
@@ -220,6 +220,13 @@ User configuration lives in `~/.config/mosaic-term/`: role prompts (`hyper.md`, 
 - **Task guardrails**: `Files:` blocks overlapping concurrent tasks on the same paths, `Freeze:` checks file hashes so protected files cannot be altered to pass a check, and `OWN COPY` isolates worker edits in detached git worktrees until accepted.
 - **Not a sandbox**: all panes run as your user and share one local control socket. Roles organize cooperating agents; they do not contain a malicious one.
 - **Local state stays out of git**: `.gitignore` excludes `sessions/`, `allowed-checks.json`, `claude-hooks.json`, `.tasks/`, `.mosaic/`, backups, and `.env`/key files.
+
+## macOS and Windows (experimental)
+
+The tests pass on GitHub's Linux and macOS machines, but nobody has used Mosaic by hand on a Mac or on Windows yet. Reports are welcome.
+
+- **macOS:** `./install-macos.sh` checks for the Homebrew packages (`gtk+3`, `vte3`, `pygobject3`) and PyYAML, tells you what is missing, and installs without overwriting your configuration. `Cmd+C` and `Cmd+V` work in addition to the shortcuts below. The Blackboard's live view is Linux-only.
+- **Windows 11:** Mosaic runs inside WSL 2 (Ubuntu). `.\install-windows.ps1` in PowerShell checks WSL, runs the Linux installer inside it and adds a Start menu shortcut. Keep projects in the Linux file system and install your agents inside WSL. The installation inside WSL has not been tested.
 
 ## Updating from an older version
 

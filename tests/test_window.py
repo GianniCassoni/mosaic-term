@@ -15,7 +15,7 @@ import time
 import unittest
 
 from fake_agy import NEON
-from helpers import PROGRAM, TEMP
+from helpers import PRETEND, PROGRAM, TEMP
 
 BIN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin")
 OPUS, CODEX = "claude-opus-4-5-20250929", "gpt-5-codex"
@@ -113,6 +113,8 @@ runpy.run_path("PROGRAM", run_name="__main__")
 
 def display(case, env):
     """Start a display of our own; the variables for the window, or None when this machine has none to offer."""
+    if sys.platform == "darwin":                # GTK draws on the real screen there, and Xvfb would not be asked
+        return None
     def start(*command, **options):
         process = subprocess.Popen(command, env=env, stderr=subprocess.DEVNULL, **options)
         case.addClassCleanup(stop, process)
@@ -164,6 +166,8 @@ def script(path, text):
 class Window(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        if PRETEND:
+            raise unittest.SkipTest("the pretended Mac is inside the test's own process; this one starts the program as it is")
         cls.folder = os.path.realpath(tempfile.mkdtemp(prefix="w-", dir=TEMP))
         cls.addClassCleanup(shutil.rmtree, cls.folder, ignore_errors=True)
         cls.home, cls.run_dir, bin_, cls.project = (os.path.join(cls.folder, n) for n in ("home", "run", "bin", "project"))
@@ -185,7 +189,7 @@ class Window(unittest.TestCase):
                    "GSETTINGS_BACKEND": "memory", "DBUS_SESSION_BUS_ADDRESS": f"unix:path={cls.folder}/no-bus"}
         shown = display(cls, cls.env)
         if not shown:
-            raise unittest.SkipTest("the window test needs a virtual display: neither Xvfb nor broadwayd is installed")
+            raise unittest.SkipTest("the window test needs a virtual display: a Mac has none, elsewhere Xvfb or broadwayd must be installed")
         cls.write_project()
         cls.start_window(shown)
 
