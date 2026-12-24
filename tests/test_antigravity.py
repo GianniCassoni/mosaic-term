@@ -270,7 +270,7 @@ class Unreadable(Case):
             db.execute("SELECT * FROM steps")                   # nobody can read it now
         begin = time.monotonic()
         self.assertEqual(used(talk), UNKNOWN)
-        self.assertLess(time.monotonic() - begin, 3)
+        self.assertLess(time.monotonic() - begin, 8 if sys.platform == "darwin" else 3)     # GitHub's Mac sleeps 3 times too long
         talk.close()
         self.assertEqual(used(talk), only(107))
 

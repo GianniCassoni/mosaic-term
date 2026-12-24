@@ -321,6 +321,7 @@ for line in sys.stdin:
             release()
 
     def test_a_lock_that_is_held(self):
+        self.clock.stop()                                       # here the waiting itself is tested, in real time
         for (kind, entry), actions in zip(self.KINDS, ((("remove", "the first"),), (("add", self.KINDS[1][1].format("another", 1)),
                                                                                     ("patch", "too slow", "too large")))):
             with self.subTest(kind):
