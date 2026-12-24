@@ -21,7 +21,7 @@ import test_safety
 from fake_mac import procargs
 from helpers import MAC, PRETEND, PROGRAM, TEMP, Clock, PaneCase, ProjectCase, QuestionCase, Session, Widget, Window, mosaic, program_tree
 
-HIDDEN = ("API_KEY=HIDDEN-VALUE", "HOME=/home/somebody", "PATH=/usr/bin", "x=\n", "TOKEN=HIDDEN-VALUE two")
+HIDDEN = ("API_KEY=HIDDEN-VALUE", "HOME=/Users/somebody", "PATH=/usr/bin", "x=\n", "TOKEN=HIDDEN-VALUE two")
 ODD = ("claude", "--resume", "two words", 'a "quoted" one', "it's", "line\nbreak\n", "", "--text=", "$(touch PWNED)", "\u00e4\u4e2d", "")
 SID = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"
 
