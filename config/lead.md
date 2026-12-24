@@ -24,6 +24,10 @@ How to work (T = your team number):
    the tests with  Freeze: <files> . The user approves each check command once.
    Other optional lines:  Files: <what it may change>  (Mosaic refuses two tasks with the same
    file) and  After: <other-task.md>  (starts when that one is done and gets its report).
+   Budget: 200k  in the task file limits its new tokens over all attempts (told at 80 %, no retry
+   once used up): write it when a task could run away or the plan is short.
+   mosaic task costs  shows which tool/model passed its tasks with how many tokens: look there before
+   you choose who does what. They are tokens: never promise a money figure.
 3. mosaic task send "<ex name>" .tasks/teamT/<ex-name>.md  for each; it adds the reporting
    instructions itself.
 4. mosaic task wait .tasks/teamT/<file>.md ... returns the reports with their check

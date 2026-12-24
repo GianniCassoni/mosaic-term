@@ -19,7 +19,8 @@ Control a running Mosaic from any terminal (used by an orchestrator agent):
   mosaic wait 2 3 [--quiet 20] [--timeout 100]   return when those panes go quiet
   mosaic task send "ex 1" .tasks/ex-1.md      hand out a task file
   mosaic task wait                wait for the open tasks, run their checks, print the reports
-  mosaic task list                state of every task
+  mosaic task list                state, tokens and model of every task
+  mosaic task costs               tokens per finished task, and which tool/model works best
   mosaic ask "question"           ask the agent above you (EX -> lead -> hyper)
   mosaic reply 3 "answer"         answer question 3
   mosaic changes "ex 1"           what an EX changed
@@ -47,6 +48,8 @@ Shortcuts (inside any pane):
   Ctrl+plus / minus / 0   font size bigger / smaller / reset
   F11                     fullscreen
 """
+import contextlib
+import fcntl
 import glob
 import json
 import os
@@ -311,7 +314,8 @@ Memory is one small file, <tt>.mosaic/memory.md</tt>, in the project (4000 chara
 A line <tt>Check: pytest -q</tt> in the task file must succeed before the task counts as done: a failure goes straight
 back to the EX (twice), without costing the orchestrator tokens. <tt>Freeze: tests/x.py</tt> forbids editing that file.
 You approve each check command once per project. <tt>After: other.md</tt> starts a task when another is done, and
-<tt>Files: src/a.py</tt> stops two EX from changing the same file.
+<tt>Files: src/a.py</tt> stops two EX from changing the same file. <tt>Budget: 200k</tt> limits the new tokens of a task over
+all its attempts: you are told at 80%, and when it is used up a failed check is not sent back again. The EX is never stopped.
 An EX that is stuck uses <tt>mosaic ask "…"</tt>; its lead answers with <tt>mosaic reply</tt>.
 
 <b>CHANGES AND OWN COPIES</b>
@@ -322,7 +326,8 @@ orchestrators decide. Put-away work stays in git: <tt>git for-each-ref refs/mosa
 
 <b>TASK BOARD, BUDGET, AUTOSAVE</b>
 <b>TASKS</b> (Ctrl+Shift+T) lists every task and what needs you. <b>TOKENS</b> sets a budget: when it is used up no new tasks go
-out. Mosaic saves itself every minute; after a crash it offers to reopen, and <b>LOAD</b> lists the last windows.
+out. <tt>mosaic task costs</tt> shows the tokens of each finished task and compares the tools and models: tokens per passed task,
+passed at the first try, time. Subagents of Antigravity are not counted. Mosaic saves itself every minute; after a crash it offers to reopen, and <b>LOAD</b> lists the last windows.
 
 <b>WHAT AN AGENT IS DOING</b>  <b>●</b> working   <b>○</b> finished its turn   <b>▲ NEEDS YOU</b> waiting for your approval
 Claude and Codex report this themselves when Mosaic starts them. When another window is in front you also get a
@@ -393,6 +398,21 @@ def group_pids(pgid):
     return out
 
 
+def start_ticks(pid):
+    """When a process was started, in clock ticks since boot. With the pid it names one process for good."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return int(f.read().rsplit(")", 1)[1].split()[19])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def process_start(pid):
+    """Time when a process was started."""
+    ticks = start_ticks(pid)
+    return ticks and time.time() - time.clock_gettime(time.CLOCK_BOOTTIME) + ticks / os.sysconf("SC_CLK_TCK")
+
+
 def agent_name(argv):
     for a in argv[:3]:
         base = os.path.basename(a)
@@ -438,6 +458,15 @@ def agy_session(pids):
         except OSError:
             pass
     return None
+
+
+def find_session(tool, pgid):
+    """(pid, session) of the agent, which may be a child of its starter. Reads all of /proc: not for the window's own thread."""
+    for pid in group_pids(pgid):
+        sid = codex_session(pid) if tool == "codex" else agy_session([pid])
+        if sid:
+            return pid, sid
+    return None, None
 
 
 def restore_command(pgid, argv, session=None):
@@ -519,29 +548,40 @@ UNSAFE_RE = re.compile(r"(ignore|disregard|forget)\b.{0,30}\b(previous|prior|abo
 
 
 def project_root(cwd):
-    """The git repository of a folder (worktrees lead to their main repository), else the folder."""
-    d = cwd
+    """The git repository of a folder (worktrees lead to their main repository), else the folder that holds .tasks, else the folder.
+    Always a real path: with links or .. in it, any folder could pass for a project whose checks are allowed."""
+    cwd = d = os.path.realpath(cwd)
     while True:
         git = os.path.join(d, ".git")
         if os.path.isdir(git):
             return d
         if os.path.isfile(git):
+            if os.path.islink(git):             # the .git of another folder
+                return d
             try:
                 with open(git) as f:
                     target = f.read().split("gitdir:", 1)[1].strip()
                 target = os.path.normpath(os.path.join(d, target))
                 if "/.git/worktrees/" in target:
                     with open(os.path.join(target, "gitdir")) as f:      # the repository must know this worktree too:
-                        back = os.path.join(target, f.read().strip())    # else any folder could claim its saved checks
-                    if os.path.realpath(back) == os.path.realpath(git):
-                        return target.split("/.git/worktrees/")[0]
-            except (OSError, IndexError):
+                        back = os.path.normpath(os.path.join(target, f.read().strip()))     # else any folder could claim its saved checks
+                    both = os.path.commonpath([target, back])            # a home that became a link leads both; a link of one alone,
+                    real = [os.path.normpath(os.path.join(os.path.realpath(both), os.path.relpath(p, both))) for p in (target, back)]
+                    if real == [os.path.realpath(target), git]:          # like one put in the place of a moved worktree, doesn't count
+                        return real[0].split("/.git/worktrees/")[0]
+            except (OSError, IndexError, ValueError):
                 pass
             return d
         up = os.path.dirname(d)
         if up == d:
-            return cwd
+            holder, tasks, _ = (cwd + "/").rpartition("/.tasks/")
+            return (holder or "/") if tasks else cwd
         d = up
+
+
+def real_file(path):
+    """The path of a file without links in its folders."""
+    return os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
 
 
 def memory_entries(root):
@@ -1224,16 +1264,35 @@ MAX_RETRIES = 2
 REPORT_LIMIT = 3000
 TASK_USAGE = """usage: mosaic task send PANE FILE.md     hand a task file to a pane
        mosaic task wait [FILE.md ...]    wait, run the checks, print the reports
-       mosaic task list
+       mosaic task list                  state, tokens and model of every task
+       mosaic task costs                 tokens per finished task, and which tool/model works best
 In the task file, optional lines:   Files: src/a.py src/b/*        what this task may change
                                     After: other-task.md           wait until that task is done
                                     Check: pytest -q tests/test_x.py
-                                    Freeze: tests/test_x.py"""
+                                    Freeze: tests/test_x.py
+                                    Budget: 200k                   new tokens, all attempts: no retry when used up"""
 
 
 def task_field(body, name):
     """Words or command after 'Name:' lines, also inside Markdown such as **Check:** `x`."""
     return [m.strip("` ") for m in re.findall(rf"^[^\w\n]*{name}:\W*?[ \t]+(.+?)[ \t`]*$", body, re.M | re.I)]
+
+
+def outside_code(body):
+    """The text without its ``` and ~~~ blocks: a Budget: in an example is not meant."""
+    return re.sub(r"^[ \t]*(`{3,}|~{3,})[^`\n]*\n(?:.*\n)*?[ \t]*\1[`~]*[ \t]*$", "", body, flags=re.M)
+
+
+def parse_budget(text):
+    """'200k', '1.5M' or '80000' -> tokens."""
+    m = re.fullmatch(r"([\d.]+)\s*([kKmM]?)", text.strip("*` \t\n"))
+    try:
+        tokens = round(float(m.group(1)) * {"k": 1e3, "m": 1e6}.get(m.group(2).lower(), 1))
+    except (AttributeError, ValueError, OverflowError):
+        tokens = 0
+    if tokens < 1:
+        raise ValueError(f"Budget: {text.strip()!r} is not a number of tokens; write for example 200k, 1.5M or 80000")
+    return tokens
 
 
 def overlap(a, b):
@@ -1252,30 +1311,112 @@ def file_hash(path):
         return None
 
 
+def is_number(x):
+    try:
+        return isinstance(x, (int, float)) and not isinstance(x, bool) and 0 <= x < 1e15      # no sum of these can overflow
+    except OverflowError:
+        return False
+
+
+def listed(x):
+    return x if isinstance(x, list) else []
+
+
+def mended_attempt(a):
+    """An attempt of a damaged state file: what can't be right is unknown, but the attempt doesn't vanish."""
+    a = dict(a) if isinstance(a, dict) else {}
+    a.update({name: a[name] if is_number(a.get(name)) else 0 for name in ("start", "end", "seconds")},
+             tokens=a.get("tokens") if is_number(a.get("tokens")) else None, models=a["models"] if isinstance(a.get("models"), dict) else {},
+             **{name: a[name] if isinstance(a.get(name), str) else None for name in ("tool", "model")})
+    return a
+
+
+# What every state of a task has, and what older ones may lack.
+TASK_NEEDS = {"path": str, "who": str, "cwd": str, "state": str, "pane": int, "sent": (int, float)}
+TASK_MAY = {"after": [], "freeze": [], "files": [], "frozen": {}, "tries": 0}
+
+
+def good_state(d):
+    """The content of a state file ready for use, or None: a damaged file is skipped, never deleted."""
+    if not isinstance(d, dict) or not all(isinstance(d.get(k), kind) for k, kind in TASK_NEEDS.items()) or not is_number(d["sent"]) \
+            or not all(isinstance(d.get(k, default), type(default)) for k, default in TASK_MAY.items()) \
+            or not os.path.isabs(d["path"]) or not isinstance(d.get("check"), (str, type(None))) \
+            or not all(is_number(d.get(k, 0)) for k in ("tries", "check_started")) \
+            or not all(isinstance(x, str) and "\0" not in x for x in [d["path"], d["cwd"], d.get("check") or "", *d.get("frozen", {}),
+                                                                      *(x for k in ("after", "freeze", "files") for x in d.get(k, []))]):
+        return None
+    d = {**{k: type(default)(default) for k, default in TASK_MAY.items()}, **d}
+    if "attempts" in d:
+        d["attempts"] = [mended_attempt(a) for a in listed(d["attempts"])]
+    if "sessions" in d:
+        d["sessions"] = [x for x in listed(d["sessions"]) if isinstance(x, str)]
+    for name in ("started", "handed", "given", "budget"):
+        if name in d and not is_number(d[name]):
+            d[name] = None
+    for name in ("tool", "inbox", "mark"):
+        if name in d and not (isinstance(d[name], str) and "\0" not in d[name]):
+            d[name] = None
+    return d
+
+
+def saved_checks(data, project):
+    """The commands that are always allowed in a project. Odd entries of the file are skipped, never a yes."""
+    return [command for command in listed(data.get(project)) if isinstance(command, str)]
+
+
+def good_attempt(a):
+    return isinstance(a, dict) and (a.get("tokens") is None or is_number(a["tokens"])) and is_number(a.get("seconds")) \
+        and all(isinstance(a.get(k), (str, type(None))) for k in ("tool", "model"))
+
+
 class Task:
     """State of one handed-out task file, in .mosaic/tasks/ of the project."""
 
-    def __init__(self, path):
+    def __init__(self, path, d=None):
         self.path = os.path.abspath(path)
-        self.folder = os.path.join(project_root(os.path.dirname(self.path)), ".mosaic", "tasks")
+        holder, tasks, _ = self.path.rpartition("/.tasks/")
+        linked = tasks and os.path.islink(holder + "/.tasks")           # its tasks still belong to the project
+        self.folder = os.path.join(project_root(holder if linked else os.path.dirname(self.path)), ".mosaic", "tasks")
         self.key = re.sub(r"[^A-Za-z0-9]+", "-", self.path).strip("-")[-120:]
-        self.d = {}
-        try:
+        self.d = d or {}
+        if d is None:
+            self.load()
+
+    def load(self):
+        """Read the state again; a damaged or missing file changes nothing."""
+        with contextlib.suppress(OSError, ValueError, RecursionError):
             with open(self.file("json")) as f:
-                self.d = json.load(f)
-        except (OSError, ValueError):
-            pass
+                self.d = good_state(json.load(f)) or self.d
 
     def file(self, ext):
         return os.path.join(self.folder, f"{self.key}.{ext}")
 
-    def save(self, **changes):
-        self.d.update(changes)
+    def make_folder(self):
         os.makedirs(self.folder, exist_ok=True)
         ignore = os.path.join(os.path.dirname(self.folder), ".gitignore")
         if not os.path.exists(ignore):
             with open(ignore, "w") as f:
                 f.write("*\n")
+
+    @contextlib.contextmanager
+    def lock(self, wait=False):
+        """One process at a time moves a task on. Gives False when another one is at it; a killed one leaves no lock behind."""
+        self.make_folder()
+        try:
+            fd = os.open(self.file("lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        except OSError as e:
+            sys.exit(f"mosaic: can't lock {self.file('lock')}: {e.strerror}")
+        with open(fd, "w") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+            except BlockingIOError:
+                yield False
+                return
+            yield True
+
+    def save(self, **changes):
+        self.d.update(changes)
+        self.make_folder()
         with open(self.file("json") + ".tmp", "w") as f:
             json.dump(self.d, f)
         os.replace(self.file("json") + ".tmp", self.file("json"))
@@ -1293,9 +1434,13 @@ class Task:
         """Where the EX writes it: inside its own copy when it has one."""
         return self.d.get("inbox") or self.report
 
+    @property
+    def shelved(self):
+        return self.report[:-len(".done.md")] + ".previous.done.md"
+
     def shelve_report(self):
         if os.path.exists(self.report):
-            os.replace(self.report, self.report[:-len(".done.md")] + ".previous.done.md")
+            os.replace(self.report, self.shelved)
         if self.d.get("inbox") and os.path.exists(self.d["inbox"]):
             os.remove(self.d["inbox"])
 
@@ -1315,43 +1460,363 @@ class Task:
     def broken_freeze(self):
         return [f for f, h in self.d.get("frozen", {}).items() if file_hash(f) != h]
 
-    def start_check(self):
-        """Run the check in the background so a long test survives the end of `mosaic task wait`."""
-        for ext in ("rc", "log"):
-            if os.path.exists(self.file(ext)):
-                os.remove(self.file(ext))
-        log, rc = shlex.quote(self.file("log")), shlex.quote(self.file("rc"))
+    def check_file(self, ext):
+        """Log or result of the present check. Each start has a mark: an older check that still runs writes elsewhere."""
+        return self.file(f"{self.d['mark']}.{ext}" if self.d.get("mark") else ext)
+
+    def start_check(self, folder):
+        """Run the check in the background so a long test survives the end of `mosaic task wait`. folder: an open descriptor."""
+        import uuid
+        for name in os.listdir(self.folder):
+            if name.startswith(self.key + ".") and name.endswith((".rc", ".log", ".rc.tmp")):
+                with contextlib.suppress(FileNotFoundError):        # an older check that ends just now renames its file
+                    os.remove(os.path.join(self.folder, name))
+        self.d["mark"] = uuid.uuid4().hex[:12]
+        log, rc = shlex.quote(self.check_file("log")), shlex.quote(self.check_file("rc"))
         subprocess.Popen(["bash", "-c", f"timeout 900 bash -c {shlex.quote(self.d['check'])} > {log} 2>&1; "
-                          f"echo $? > {rc}.tmp; mv {rc}.tmp {rc}"], cwd=self.d["cwd"], start_new_session=True,
+                          f"echo $? > {rc}.tmp; mv {rc}.tmp {rc}"], cwd=f"/proc/self/fd/{folder}", start_new_session=True,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.save(state="checking", check_started=time.time())
 
     def check_result(self):
         try:
-            with open(self.file("rc")) as f:
+            with open(self.check_file("rc")) as f:
                 code = int(f.read())
         except (OSError, ValueError):
             return (124, "the check never finished") if time.time() - self.d.get("check_started", 0) > 930 else None
-        with open(self.file("log"), errors="replace") as f:
+        with open(self.check_file("log"), errors="replace") as f:
             return code, "\n".join(f.read().splitlines()[-25:])[-1800:]
 
     def text(self):
-        with open(self.report, errors="replace") as f:
-            t = f.read().strip()
+        try:
+            with open(self.report, errors="replace") as f:
+                t = f.read().strip()
+        except OSError:
+            return "(its report is gone)"
         return t if len(t) <= REPORT_LIMIT else t[:REPORT_LIMIT] + f"\n[cut: the full report is in {os.path.relpath(self.report)}]"
 
 
+TASK_FILES = {}         # state file -> (its time, size and inode, the task or None)
+
+
 def project_tasks(folder=None):
+    """The tasks of a project, oldest first. A state file is read again only when it has changed."""
     out = []
-    for path in glob.glob(os.path.join(project_root(folder or os.getcwd()), ".mosaic", "tasks", "*.json")):
-        try:
-            with open(path) as f:
-                task = Task(json.load(f)["path"])
-        except (OSError, ValueError, KeyError):
+    try:
+        entries = list(os.scandir(os.path.join(project_root(folder or os.getcwd()), ".mosaic", "tasks")))
+    except OSError:
+        return out
+    for entry in entries:
+        if not entry.name.endswith(".json"):
             continue
-        if os.path.exists(task.path):
+        try:
+            s = entry.stat()
+            stamp, kept = (s.st_mtime_ns, s.st_size, s.st_ino), TASK_FILES.get(entry.path)
+            if not kept or kept[0] != stamp:
+                kept = TASK_FILES[entry.path] = (stamp, read_state(entry.path))
+        except OSError:
+            continue
+        if kept[1] and os.path.exists(kept[1].path):
+            task = Task.__new__(Task)           # a copy: callers change what they get
+            task.__dict__.update(kept[1].__dict__)
+            task.d = {k: v.copy() if isinstance(v, (list, dict)) else v for k, v in task.d.items()}
             out.append(task)
-    return sorted(out, key=lambda t: t.d.get("sent", 0))
+    return sorted(out, key=lambda t: t.d["sent"])
+
+
+def read_state(path):
+    try:
+        with open(path) as f:
+            d = good_state(json.load(f))
+    except (ValueError, RecursionError):
+        return None
+    return Task(d["path"], d) if d else None
+
+
+# What a task has used: one entry per attempt in its state, and one line per finished task in .mosaic/costs.jsonl.
+# None means "not counted" and is never treated as 0.
+TOOL_TITLES = {"claude": "Claude", "codex": "Codex", "google": "Antigravity"}
+
+
+def tool_name(argv):
+    """claude | codex | google, or the name of whatever else runs there."""
+    name = agent_name(argv)
+    if name or not argv:
+        return {"agy": "google"}.get(name, name)
+    words = argv[1:] if len(argv) > 1 and re.match(r"(python|node|bash|sh)[\d.]*$", os.path.basename(argv[0])) else argv
+    return os.path.basename(words[0])
+
+
+def runs_in(task, info):
+    """Was this task really typed into this pane? A pane of the same number in another window doesn't count."""
+    d = task.d
+    return (info.get("tasks") or {}).get(task.key, -1) >= (d.get("given") or 0) \
+        or bool(set(d.get("sessions", [])) & set(info.get("sessions") or []))
+
+
+def attempt_start(task, info):
+    """When the text of the present attempt was typed; None while it waits in the queue of the pane, or when nobody saw it."""
+    d = task.d
+    typed = (info.get("tasks") or {}).get(task.key, 0) if runs_in(task, info) else 0
+    return d.get("started") or (typed if typed and typed >= (d.get("handed") or d.get("sent", 0)) else None)
+
+
+def attempt_end(task, info, start):
+    """Now, or earlier: a minute after the report (it still says goodbye), when another tool started there after the report,
+    or when the next task was typed into the pane."""
+    mine = runs_in(task, info)
+    ends = [time.time()] + [t for t in (info.get("tasks") or {}).values() if mine and t > start]
+    for path in {task.report, task.their_report}:
+        with contextlib.suppress(OSError):
+            written = os.path.getmtime(path)
+            if written >= start - 1:
+                ends += [written + 60] + [t for t, _tool in info.get("tools") or [] if mine and t > written]
+    return max(start, min(ends))
+
+
+def note_start(task, info):
+    """Keep what only the window knows, so that the count survives its restart: start, tool and conversations."""
+    d = task.d
+    if not runs_in(task, info):
+        return
+    new = {"started": attempt_start(task, info), "sessions": join(d.get("sessions", []), info.get("sessions") or [])}
+    if new["started"] and not d.get("tool"):
+        new["tool"] = next(iter(tools_between(info.get("tools") or [], new["started"], time.time())), None)
+    if any(d.get(k) != v for k, v in new.items()):
+        task.save(**new)
+
+
+def join(a, b):
+    return list(dict.fromkeys([*a, *b]))
+
+
+def ask_usage(ask, task, info, start, end, live=False):
+    """The window's count for this attempt; what nobody can tell for sure is not counted. live: it still runs, so what is known will do."""
+    d, r = task.d, {}
+    if runs_in(task, info):
+        with contextlib.suppress(SystemExit):       # an old window doesn't know this request
+            r = ask({"cmd": "usage", "pane": str(d["pane"]), "start": start, "end": end, "sessions": d.get("sessions", []),
+                     "tool": d.get("tool"), "live": live})
+    elif d.get("sessions"):                         # its pane is closed or belongs to another window: its files are still there
+        r = count_tool(d.get("tool"), d["sessions"], start, end)
+    if d.get("tool") and r.get("tool") != d["tool"]:
+        r = {"tool": d["tool"]}
+    return r
+
+
+def close_attempt(ask, task, info, result):
+    """Write down what the attempt that just ended has used; the same attempt is never written twice."""
+    d = task.d
+    start, seen = attempt_start(task, info), {}
+    others = [t.d for t in project_tasks(os.path.dirname(task.path))
+              if t.key != task.key and set(t.d.get("sessions", [])) & set(d.get("sessions", []))]
+    if start is None:                   # nobody saw when it was typed: the time in the queue may hold other work
+        handed, seen = d.get("handed") or d["sent"], {"start_unseen": True}
+        before = [a["start"] for a in d.get("attempts", []) if a.get("start_unseen") and a["start"] >= handed]
+        start = max(before or [handed] + [a.get("end") or 0 for o in others for a in o.get("attempts", [])])
+    here = runs_in(task, info)          # then only a task of this pane ends it: an older conversation may go on in another one
+    end = min([attempt_end(task, info, start)] + [o["started"] for o in others if (o.get("started") or 0) > start
+                                                  and (o.get("pane") == d["pane"] or not here)])
+    used = ask_usage(ask, task, info, start, end) if end > start else {"tool": d.get("tool")}
+    models = used.get("models") or {}
+    attempt = {"start": start, "end": end, "tool": used.get("tool") or tool_name(info.get("command", "").split()),
+               "model": used.get("model") or " + ".join(sorted(models)) or None, "tokens": used.get("tokens"), "models": models,
+               "seconds": round(end - start), "result": result, **seen}
+    same = lambda a: a["start"] == start or a.get("start_unseen") and a["start"] >= (d.get("handed") or start)  # noqa: E731
+    task.save(attempts=[a for a in d.get("attempts", []) if not same(a)] + [attempt],
+              sessions=join(d.get("sessions", []), used.get("sessions") or []))
+
+
+def end_task(task, state, **more):
+    """After close_attempt: keep the state and add one line to the project's history. No prompt, no report in it."""
+    task.save(state=state, **more)
+    root, d = os.path.dirname(os.path.dirname(task.folder)), task.d
+    name = os.path.relpath(real_file(task.path), root)
+    line = {"time": time.time(), "task": os.path.basename(name) if name.startswith("..") else name, "who": d["who"], "result": state,
+            "over_budget": bool(d.get("over_budget")), "budget": d.get("budget"), "attempts": d["attempts"]}
+    path = os.path.join(root, ".mosaic", "costs.jsonl")
+    try:
+        with open(os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o644), "r+b", buffering=0) as f:
+            size = f.seek(0, os.SEEK_END)
+            f.seek(max(0, size - 1))
+            torn = size and f.read(1) != b"\n"              # a line that was cut off must not swallow this one
+            f.write((b"\n" if torn else b"") + json.dumps(line).encode() + b"\n")
+    except OSError as e:
+        print(f"mosaic: costs not saved: {e.strerror}", file=sys.stderr)
+
+
+def spent(d, live=None):
+    """(tokens or None, the attempts) of a task so far. live: the count of the attempt that still runs."""
+    attempts = [a for a in d.get("attempts", []) if not live or a["start"] != live["start"]] + ([live] if live else [])
+    counts = [a.get("tokens") for a in attempts]
+    return None if None in counts or not counts else sum(counts), attempts
+
+
+def budget_spent(d, live=None):
+    """(tokens known for sure, are these all?) A task is stopped only for tokens that are certainly its own."""
+    known = [a["tokens"] for a in spent(d, live)[1] if a.get("tokens") is not None and not a.get("start_unseen")]
+    return sum(known), len(known) == len(spent(d, live)[1]) > 0
+
+
+def budget_used(d, live=None):
+    """'231k of 200k', or 'at least 300k of 100k' when a part was not counted."""
+    known, all_known = budget_spent(d, live)
+    return ("" if all_known else "at least ") + f"{short_number(known)} of {short_number(d['budget'])}"
+
+
+def short_models(names):
+    """Raw model name -> short one; two that would look alike keep their full names."""
+    def short(name):
+        parts = [re.sub(r"-(\d+)-(\d{1,2})$", r"-\1.\2", re.sub(r"-\d{8}$", "", re.sub(r"^claude-", "", part)))
+                 for part in name.split(" + ")]
+        return "".join(c for c in " + ".join(parts) if c.isprintable())
+    out = {name: short(name) for name in names}
+    return {name: s if list(out.values()).count(s) == 1 else name for name, s in out.items()}
+
+
+def spent_words(d, live=None):
+    """' · 48k of 200k tokens · opus-4.5' or ' · not counted · antigravity' for lists; empty before anything ran."""
+    tokens, attempts = spent(d, live)
+    if not attempts:
+        return ""
+    if tokens is None and d.get("budget") and budget_spent(d, live)[0] >= d["budget"]:
+        words = budget_used(d, live) + " tokens"
+    elif tokens is None:
+        missing = sum(a.get("tokens") is None for a in attempts)
+        words = "not counted" + (f" ({missing} of {len(attempts)} attempts)" if missing < len(attempts) else "")
+    else:
+        words = short_number(tokens) + (f" of {short_number(d['budget'])}" if d.get("budget") else "") + " tokens"
+    names = short_models({a["model"] for a in attempts if a.get("model")})
+    who = sorted({names[a["model"]] if a.get("model") else TOOL_TITLES.get(a.get("tool"), a.get("tool") or "").lower() for a in attempts} - {""})
+    return " · ".join([""] + [words] + ([", ".join(who)] if who else []))
+
+
+def budget_words(task):
+    """What to say about the budget with a result; that it could not be checked is said only once."""
+    d = task.d
+    if not d.get("budget"):
+        return ""
+    known, all_known = budget_spent(d)
+    if all_known or known >= d["budget"]:
+        return f"Budget: {budget_used(d)} new tokens used\n"
+    if d.get("budget_said"):
+        return ""
+    task.save(budget_said=True)
+    missing = next((a for a in reversed(d.get("attempts", [])) if a.get("tokens") is None), None)
+    if not missing:
+        return "budget not checked: the start of the work was not seen\n"
+    title = TOOL_TITLES.get(missing.get("tool"), missing.get("tool"))
+    return "budget not checked: " + ("its tokens could not be read (Antigravity)" if missing.get("tool") == "google" else
+                                     f"no token numbers from {title} for this task" if missing.get("tool") in TOOL_TITLES
+                                     else f"{title or 'the agent'} does not report tokens") + "\n"
+
+
+def read_costs(root):
+    """The finished tasks of a project, oldest first. Lines that are cut off or damaged are skipped."""
+    def good(e):
+        return isinstance(e, dict) and isinstance(e.get("task"), str) and isinstance(e.get("result"), str) \
+            and isinstance(e.get("attempts"), list) and e["attempts"] and all(map(good_attempt, e["attempts"]))
+    out = []
+    try:
+        with open(os.path.join(root, ".mosaic", "costs.jsonl"), errors="replace") as f:
+            for line in f:
+                with contextlib.suppress(ValueError, RecursionError):
+                    e = json.loads(line)
+                    if good(e):
+                        out.append(e)
+    except OSError:
+        pass
+    return out
+
+
+def cost_group(entry):
+    """'tool/model' of a finished task; 'codex/x -> claude/y' when others went on with it. All it used, and its result, belong there."""
+    return " -> ".join(dict.fromkeys(f"{a.get('tool') or 'unknown'}/{a.get('model') or '-'}" for a in entry["attempts"]))
+
+
+def cost_summary(entries):
+    """{cost_group: numbers}. tokens_per_passed holds the failed attempts and tasks too: they were spent on the way. Tasks with
+    uncounted attempts or without a check result are left out of it. seconds is the mean time per task."""
+    rows = {}
+    for e in entries:
+        r = rows.setdefault(cost_group(e), {"tasks": 0, "passed": 0, "first_try": 0, "seconds": 0, "uncounted": 0, "tokens": 0, "counted": 0})
+        passed, tokens = e["result"] == "passed", spent(e)[0]
+        r["tasks"] += 1
+        r["passed"] += passed
+        r["first_try"] += passed and len(e["attempts"]) == 1
+        r["uncounted"] += tokens is None
+        r["seconds"] += sum(a["seconds"] for a in e["attempts"])
+        if e["result"] != "reported" and tokens is not None:
+            r["counted"] += passed
+            r["tokens"] += tokens
+    return {name: {"tasks": r["tasks"], "passed": r["passed"], "first_try": r["first_try"],
+                   "tokens_per_passed": round(r["tokens"] / r["counted"]) if r["counted"] else None,
+                   "seconds": round(r["seconds"] / r["tasks"]), "uncounted": r["uncounted"]} for name, r in rows.items()}
+
+
+def time_words(seconds):
+    return f"{seconds:.0f}s" if seconds < 60 else f"{seconds / 60:.0f}m" if seconds < 3600 else f"{seconds // 3600:.0f}h{seconds % 3600 // 60:02.0f}"
+
+
+def table(rows):
+    """Columns as wide as their longest cell; the last one is free."""
+    rows = [["".join(c for c in str(cell) if c.isprintable()) for cell in row] for row in rows]
+    wide = [max(len(row[i]) for row in rows) for i in range(len(rows[0]) - 1)] + [0]
+    return ["  ".join(cell.ljust(w) for cell, w in zip(row, wide)).rstrip() for row in rows]
+
+
+def costs_text(entries):
+    if not entries:
+        return "no finished tasks yet"
+    names = short_models({a["model"] for e in entries for a in e["attempts"] if a.get("model")})
+
+    def title(group):
+        parts = [part.partition("/") for part in group.split(" -> ")]
+        return " -> ".join(TOOL_TITLES.get(tool, tool) + ("" if model in ("-", "") else " " + names.get(model, model)) for tool, _, model in parts)
+    rows = [["result", "attempts", "tokens", "time", "tool/model", "task"]]
+    for e in reversed(entries[-30:]):
+        tokens = spent(e)[0]
+        rows.append(["over budget" if e.get("over_budget") else e["result"], len(e["attempts"]),
+                     "not counted" if tokens is None else short_number(tokens), time_words(sum(a["seconds"] for a in e["attempts"])),
+                     title(cost_group(e)), e["task"]])
+    summary = cost_summary(entries)
+    groups = [["tasks", "passed", "first try", "tokens per passed task", "time per task", "uncounted", "tool/model"]]
+    for name, r in sorted(summary.items(), key=lambda x: (-x[1]["tasks"], x[0])):
+        groups.append([r["tasks"], r["passed"], r["first_try"], "-" if r["tokens_per_passed"] is None else short_number(r["tokens_per_passed"]),
+                       time_words(r["seconds"]), r["uncounted"], title(name)])
+    notes, n = [], len(entries)
+    missing = [a.get("tool") for e in entries if any(a.get("tokens") is None for a in e["attempts"]) for a in e["attempts"] if a.get("tokens") is None]
+    if missing:
+        why = " (Antigravity: its tokens could not be read)" if set(missing) == {"google"} else ""
+        notes.append(f"{sum(r['uncounted'] for r in summary.values())} of {n} tasks not counted{why}")
+    unchecked = sum(e["result"] == "reported" for e in entries)
+    if unchecked:
+        notes.append(f"{unchecked} of {n} tasks had no check")
+    if notes:
+        notes = ["Left out of tokens per passed task: " + ", ".join(notes) + "."]
+    return "\n".join(table(rows) + [""] + table(groups) + [""] + notes + ["New input + output tokens, without cached re-reads. Not money."])
+
+
+def running_counts(folder, panes):
+    """[(task, count of its running attempt)] for the tasks in these panes. Reads session files: not for the window's own thread."""
+    out = []
+    for t in project_tasks(folder):
+        info = panes.get(t.d.get("pane"), {})
+        start = attempt_start(t, info) if t.d.get("state") in ("working", "checking") and runs_in(t, info) else None
+        if start:
+            used = count_tool(t.d.get("tool"), join(t.d.get("sessions", []), info["sessions"]), start, attempt_end(t, info, start),
+                              info["tools"], info["owns"], final=False)
+            out.append((t, dict(used, start=start)))
+    return out
+
+
+def ask_new(ask, req, default):         # a window opened before an update doesn't know these requests
+    try:
+        return ask(req)
+    except SystemExit as e:
+        if "unknown command" in str(e):
+            return default
+        raise
 
 
 def task_send(ask, ref, path, force=False):
@@ -1360,11 +1825,17 @@ def task_send(ask, ref, path, force=False):
     with open(path, errors="replace") as f:
         body = f.read()
     task = Task(path)
-    pane = ask({"cmd": "pane", "pane": ref})["info"]
+    r = ask({"cmd": "pane", "pane": ref, "task": task.key})
+    pane, window = r["info"], r.get("window")
     if pane["state"] == "idle":
         sys.exit(f"mosaic: no agent is running in pane {pane['pane']}, only a shell: start one first")
     words = lambda name: " ".join(task_field(body, name)).replace(",", " ").replace("`", " ").split()  # noqa: E731
-    files, check = words("Files"), task_field(body, "Check")
+    files, check, budget = words("Files"), task_field(body, "Check"), None
+    if re.search(r"^[^\w\n]*Budget:", outside_code(body), re.M | re.I):
+        try:
+            budget = parse_budget((task_field(outside_code(body), "Budget") + [""])[0])
+        except ValueError as e:
+            sys.exit(f"mosaic: {e}")
     after = []
     for name in words("After"):
         parent = Task(name if os.path.isfile(name) else os.path.join(os.path.dirname(task.path), os.path.basename(name)))
@@ -1378,30 +1849,33 @@ def task_send(ask, ref, path, force=False):
             if clash:
                 sys.exit(f"mosaic: {', '.join(clash)} already belongs to {t.name} ({t.d['who']}). Give each file to one "
                          f"task, or add  After: {os.path.basename(t.path)}  to run it later (--force to ignore).")
-    task.d = {}
-    task.save(path=task.path, pane=pane["pane"], who=pane["label"] or pane["name"], cwd=pane["cwd"], files=files,
-              check=check[0] if check else None, freeze=words("Freeze"), after=after, tries=0, sent=time.time(),
-              by=os.environ.get("MOSAIC_PANE", ""), state="waiting" if after else "new")
-    if after:
-        print(f"{task.name}: will go to {task.d['who']} after {', '.join(os.path.basename(a) for a in after)}"
-              " (run mosaic task wait)")
-    else:
-        deliver_task(ask, task)
+    with task.lock(wait=True):
+        task.load()
+        if task.d.get("state") in ("working", "checking"):      # handed out before and never finished: what it used stays in the history
+            info = next((p_ for p_ in ask({"cmd": "status"})["panes"] if p_["pane"] == task.d["pane"]), {})
+            note_start(task, info)
+            lost_attempt(ask, task, info)
+            if task.d.get("attempts"):
+                end_task(task, "gone")
+        task.d, now = {}, time.time()
+        task.save(path=task.path, pane=pane["pane"], who=pane["label"] or pane["name"], cwd=pane["cwd"], files=files,
+                  check=check[0] if check else None, freeze=words("Freeze"), after=after, tries=0, sent=now, given=now, budget=budget,
+                  attempts=[], by=os.environ.get("MOSAIC_PANE", ""), state="waiting" if after else "new",
+                  window=window, sessions=pane.get("sessions") or [])
+        if after:
+            print(f"{task.name}: will go to {task.d['who']} after {', '.join(os.path.basename(a) for a in after)}"
+                  " (run mosaic task wait)")
+        else:
+            deliver_task(ask, task)
 
 
 def deliver_task(ask, task):
     d = task.d
-    def ask_new(req, default):          # a window opened before an update doesn't know these requests
-        try:
-            return ask(req)
-        except SystemExit as e:
-            if "unknown command" in str(e):
-                return default
-            raise
-    if ask_new({"cmd": "budget"}, {"over": False})["over"]:
+    if ask_new(ask, {"cmd": "budget"}, {"over": False})["over"]:
         sys.exit("mosaic: the token budget is used up. Don't hand out more work: report to the user what is done and what is left.")
     parents = [Task(a) for a in d["after"]]
-    pane = ask_new({"cmd": "prepare", "pane": str(d["pane"]), "parents": [p_.d.get("pane") for p_ in parents]},
+    whose = {"pane": str(d["pane"]), "task": task.key, "window": d.get("window"), "sessions": d.get("sessions", [])}
+    pane = ask_new(ask, {"cmd": "prepare", **whose, "parents": [p_.d.get("pane") for p_ in parents]},
                    {"notes": [], "copy": None, "root": None, "left_out": False})
     for note in pane["notes"]:
         print(f"{d['who']}'s copy: {note}")
@@ -1409,7 +1883,7 @@ def deliver_task(ask, task):
     where, theirs, d["inbox"] = task.path, [p_.report for p_ in parents], None
     if pane["copy"]:                    # the EX lives in its own copy: bring it the task and take the report there
         def carry(path):
-            rel = os.path.relpath(path, pane["root"])
+            rel = os.path.relpath(real_file(path), os.path.realpath(pane["root"]))
             to = os.path.join(pane["copy"], rel if not rel.startswith("..") else os.path.join(".tasks", os.path.basename(path)))
             os.makedirs(os.path.dirname(to), exist_ok=True)
             if os.path.exists(path) and not os.path.islink(path) and not os.path.islink(to):
@@ -1425,8 +1899,9 @@ def deliver_task(ask, task):
         if not hits:
             sys.exit(f"mosaic: Freeze: no file matches {pat}")
         frozen.update({h: file_hash(h) for h in hits})
-    show = lambda p: os.path.relpath(p, d["cwd"]) if project_root(p) == project_root(d["cwd"]) else p  # noqa: E731
-    info = ask_new({"cmd": "pane", "pane": str(d["pane"])}, {"info": {}}).get("info", {})
+    show = lambda p: (os.path.relpath(real_file(p), os.path.realpath(d["cwd"]))  # noqa: E731
+                      if project_root(p) == project_root(d["cwd"]) else p)
+    info = ask_new(ask, {"cmd": "pane", "pane": str(d["pane"])}, {"info": {}}).get("info", {})
     delegate = (" Split this into independent subtasks and delegate them to your free EX panes with mosaic task send; "
                 "do not do all the work solo unless every EX pane is blocked on a manual prompt (report which pane is blocked)."
                 if info.get("role") in ("lead", "orchestrator") else "")
@@ -1439,30 +1914,50 @@ def deliver_task(ask, task):
               "changed, Checks run, Not verified, Open problems. Then stop."
             + (f" Your work is accepted when this succeeds: {d['check']}" if d["check"] else "")
             + (" Don't edit the frozen files named in the task." if frozen else ""))
-    r = ask({"cmd": "send", "pane": str(d["pane"]), "text": text, "queue": True})
-    task.save(state="working", sent=time.time(), frozen=frozen, nudged=False)
+    handed = time.time()
+    r = ask({"cmd": "send", **whose, "text": text, "queue": True})
+    task.save(state="working", sent=time.time(), handed=handed, started=r.get("typed"), tool=r.get("tool"), window=r.get("window"),
+              sessions=r.get("sessions") or [], frozen=frozen, nudged=False)
     print(f"{task.name}: {'queued behind current work of' if r.get('queued') else 'sent to'} {d['who']}"
           + (f" (check: {d['check']})" if d["check"] else ""))
 
 
 def task_step(ask, task, panes):
     """Advance one task. Returns None while it is under way, else (headline, body) to show."""
+    with task.lock() as mine:
+        if not mine:                    # another `mosaic task wait` is at it: look again next round
+            return None
+        task.load()
+        return advance_task(ask, task, panes)
+
+
+def advance_task(ask, task, panes):
     d = task.d
+    p = next((p_ for p_ in panes if p_["pane"] == d["pane"]), None)
+    info = p or {}
+    if d["state"] in ("working", "checking"):
+        note_start(task, info)
     if d["state"] == "waiting":
         parents = [Task(a) for a in d["after"]]
         bad = [p_ for p_ in parents if p_.d.get("state") == "failed"]
         if bad:
             return "NOT STARTED", f"it waits for {bad[0].name}, which failed. Solve that and send both again."
         if all(p_.d.get("state") in ("passed", "reported") for p_ in parents):
-            deliver_task(ask, task)
+            try:
+                deliver_task(ask, task)
+            except SystemExit as e:
+                if not refused(e, d):
+                    raise
+                return refused(e, d)
         return None
     if d["state"] == "working":
         if not task.reported():
-            p = next((p_ for p_ in panes if p_["pane"] == d["pane"]), None)
             if p is None:
+                lost_attempt(ask, task, info)
                 return "ITS PANE IS GONE", "hand it out again"
             waited = time.time() - d["sent"]
             if p["state"] == "idle" and waited > 5:
+                lost_attempt(ask, task, info)
                 return "ITS AGENT HAS EXITED", f"mosaic read {d['pane']} -n 30"
             if p.get("turn") == "approval":
                 if time.time() - p.get("turn_at", 0) < 45:
@@ -1471,26 +1966,42 @@ def task_step(ask, task, panes):
             if p.get("queued") or p["asking"] or waited < 25 or p["team_quiet"] < 25:
                 return None
             if p.get("turn") == "done" and not d.get("nudged"):    # it stopped but wrote no report: remind it once
-                ask({"cmd": "send", "pane": str(d["pane"]), "queue": True, "text":
-                     f"You stopped, but {task.their_report} does not exist. If the task is finished, write the report now. "
-                     "If you are stuck, use mosaic ask with one precise question."})
+                try:
+                    ask({"cmd": "send", "pane": str(d["pane"]), "queue": True, "about": task.key, "window": d.get("window"),
+                         "sessions": d.get("sessions", []), "text":
+                         f"You stopped, but {task.their_report} does not exist. If the task is finished, write the report now. "
+                         "If you are stuck, use mosaic ask with one precise question."})
+                except SystemExit as e:
+                    if not refused(e, d):
+                        raise
+                    return refused(e, d)
                 task.save(nudged=True, sent=time.time())
                 return None
             return "NO REPORT, PANE IS QUIET", f"it may be waiting for an answer or an approval: mosaic read {d['pane']} -n 30"
         broken = task.broken_freeze()
         if broken:
-            task.save(state="failed")
-            return "REJECTED: FROZEN FILES WERE CHANGED", ", ".join(os.path.relpath(b) for b in broken) + "\n" + task.text()
+            close_attempt(ask, task, info, "frozen")
+            end_task(task, "failed")
+            return "REJECTED: FROZEN FILES WERE CHANGED", budget_words(task) + ", ".join(os.path.relpath(b) for b in broken) + "\n" + task.text()
         if not d.get("check"):
-            task.save(state="reported")
-            return "REPORTED (no check defined)", task.text()
-        ok = ask({"cmd": "check_ok", "check": d["check"], "cwd": d["cwd"]})["answer"]
-        if ok == "ask":
-            return None
-        if ok == "no":
-            task.save(state="reported")
-            return "REPORTED (the user did not allow the check: verify it yourself)", task.text()
-        task.start_check()
+            close_attempt(ask, task, info, "no check")
+            end_task(task, "reported")
+            return "REPORTED (no check defined)", budget_words(task) + task.text()
+        try:
+            folder = os.open(d["cwd"], os.O_PATH | os.O_DIRECTORY)      # held open: the check runs in the folder that was allowed,
+        except OSError:                                                 # whatever its path leads to by then
+            return "ITS FOLDER IS GONE, THE CHECK DID NOT RUN", d["cwd"]
+        try:
+            where = os.readlink(f"/proc/self/fd/{folder}")
+            r = ask({"cmd": "check_ok", "check": d["check"], "cwd": where})
+            if r["answer"] == "yes" and r.get("cwd", where) == where == os.readlink(f"/proc/self/fd/{folder}"):
+                task.start_check(folder)
+        finally:
+            os.close(folder)
+        if r["answer"] == "no":
+            close_attempt(ask, task, info, "no check")
+            end_task(task, "reported")
+            return "REPORTED (the user did not allow the check: verify it yourself)", budget_words(task) + task.text()
         return None
     if d["state"] == "checking":
         result = task.check_result()
@@ -1498,19 +2009,84 @@ def task_step(ask, task, panes):
             return None
         code, tail = result
         if code == 0:
-            task.save(state="passed")
-            return f"CHECK PASSED: {d['check']}", task.text()
+            close_attempt(ask, task, info, "passed")
+            end_task(task, "passed")
+            return f"CHECK PASSED: {d['check']}", budget_words(task) + task.text()
+        close_attempt(ask, task, info, "failed")
+        if d.get("budget") and budget_spent(d)[0] >= d["budget"]:
+            end_task(task, "failed", over_budget=True)
+            n = len(d["attempts"])
+            return (f"OVER BUDGET: {budget_used(d)} new tokens after {n} attempt{'s' * (n != 1)}, the check still fails (exit {code}): "
+                    f"{d['check']}", tail + "\n--- report ---\n" + task.text())
         if d["tries"] < MAX_RETRIES:      # back to the executor with the error, no orchestrator needed
-            task.shelve_report()
-            task.save(state="working", tries=d["tries"] + 1, sent=time.time())
-            ask({"cmd": "send", "pane": str(d["pane"]), "queue": True, "text":
-                 f"The check failed (exit {code}): {d['check']} -- last lines: {' | '.join(tail.splitlines()[-8:])[-700:]} "
-                 f"-- full output: {task.file('log')} . Fix the cause, then write {task.their_report} again."})
-            return None
-        task.save(state="failed")
-        return f"CHECK STILL FAILS after {MAX_RETRIES + 1} attempts (exit {code}): {d['check']}", tail + "\n--- report ---\n" + task.text()
+            return send_back(ask, task, code, tail)
+        end_task(task, "failed")
+        return (f"CHECK STILL FAILS after {MAX_RETRIES + 1} attempts (exit {code}): {d['check']}",
+                budget_words(task) + tail + "\n--- report ---\n" + task.text())
     return ({"passed": "CHECK PASSED", "failed": "FAILED"}.get(d["state"], "REPORTED") + " (shown before)",
             f"report: {os.path.relpath(task.report)}")
+
+
+def refused(error, d):
+    """(headline, what to do) when the window clearly said no and typed nothing, else None."""
+    for sign, headline, advice in (
+            ("no agent is running", "ITS AGENT HAS EXITED", f"Start the agent in pane {d['pane']} again, then run mosaic task wait: it gets the text"),
+            ("no pane", "ITS PANE IS GONE", "hand it out again"),
+            ("another window", "COLLECT IT IN THE WINDOW THAT HANDED IT OUT",
+             f"Run mosaic task wait there: {d['who']} of that window then gets the text. Nothing was sent")):
+        if sign in str(error):
+            return headline, advice
+    return None
+
+
+def send_back(ask, task, code, tail):
+    d, now = task.d, time.time()
+    if d.get("budget") and not budget_spent(d)[1] and (note := budget_words(task)):
+        print(f"{task.name}: {note}", end="", flush=True)
+    before = {k: d.get(k) for k in ("state", "tries", "sent", "handed", "started", "tool")}
+    task.shelve_report()
+    task.save(state="working", tries=d["tries"] + 1, sent=now, handed=now, started=None, tool=None)
+    try:
+        r = ask({"cmd": "send", "pane": str(d["pane"]), "queue": True, "task": task.key, "window": d.get("window"),
+                 "sessions": d.get("sessions", []), "text":
+             f"The check failed (exit {code}): {d['check']} -- last lines: {' | '.join(tail.splitlines()[-8:])[-700:]} "
+             f"-- full output: {task.check_file('log')} . Fix the cause, then write {task.their_report} again."})
+    except SystemExit as e:
+        no = refused(e, d)
+        if not no:                      # no clear refusal: it may have been typed, so never type it twice
+            raise
+        with contextlib.suppress(OSError):
+            os.replace(task.shelved, task.report)
+        task.save(**before)
+        return ("CHECK FAILED, " if "WINDOW" in no[0] else "") + no[0], f"the check failed (exit {code}): {d['check']}\n{no[1]}"
+    task.save(window=r.get("window"))
+    return None
+
+
+def lost_attempt(ask, task, info):
+    """The agent is gone without a report. Counted once; if it comes back and finishes, its result replaces this.
+    No start: its text was never typed, as far as anybody knows, so there was no attempt."""
+    start = attempt_start(task, info)
+    if start and all(a["start"] != start for a in task.d.get("attempts", [])):
+        close_attempt(ask, task, info, "gone")
+
+
+def live_counts(ask, tasks):
+    """What the running attempts have used so far, from the window. A list must not wait long for it."""
+    out = {}
+
+    def count():
+        panes = {p["pane"]: p for p in ask({"cmd": "status"})["panes"]}
+        for t in tasks:
+            info = panes.get(t.d["pane"], {})
+            start = attempt_start(t, info)
+            if start and runs_in(t, info):
+                out[t.key] = dict(ask_usage(ask, t, info, start, attempt_end(t, info, start), live=True), start=start)
+    if tasks:
+        thread = threading.Thread(target=count, daemon=True)
+        thread.start()
+        thread.join(0.4)
+    return dict(out)
 
 
 def task_client(ask, rest):
@@ -1520,9 +2096,15 @@ def task_client(ask, rest):
     if action == "send" and len(rest) == 2:
         return task_send(ask, *rest, force=force)
     if action == "list":
-        for t in project_tasks():
+        tasks = project_tasks()
+        live = live_counts(ask, [t for t in tasks if t.d["state"] in ("working", "checking")])
+        for t in tasks:
             tries = f", retry {t.d['tries']}" if t.d.get("tries") else ""
-            print(f"{t.d['state']:<9} {t.d['who']:<12} {t.name}" + (f"   [{t.d['check']}{tries}]" if t.d.get("check") else ""))
+            print(f"{t.d['state']:<9} {t.d['who']:<12} {t.name}" + (f"   [{t.d['check']}{tries}]" if t.d.get("check") else "")
+                  + spent_words(t.d, live.get(t.key)))
+        return
+    if action == "costs":
+        print(costs_text(read_costs(project_root(os.getcwd()))))
         return
     if action != "wait":
         sys.exit(TASK_USAGE)
@@ -2668,13 +3250,383 @@ class PaperBar(Gtk.Box):
 
 
 # --------------------------------------------------------- token budget ----
+class SessionLog:
+    """What one session file of Claude or Codex says about new tokens: input + output, without cheap cached re-reads."""
+    unknown_since, again = None, False
+
+    def __init__(self):
+        self.offset, self.began, self.clock = 0, None, 0.0
+        self.uses = {}             # message id (codex: place in the file) -> [time, tokens (None: unknown), model]
+        self.valid = False         # was there a single record that could be read?
+        self.total = 0
+        self.running, self.model = None, None       # codex: its running total and model
+
+    def note(self, key, tokens, model):
+        """Claude repeats a message while it streams: its last numbers count, dated by its first line."""
+        at = self.clock - (1e-6 if isinstance(key, tuple) else 0)       # a running total belongs to what came before it
+        use = self.uses.setdefault(key, [at, 0, None])
+        self.total += (tokens or 0) - (use[1] or 0)
+        use[1], use[2] = tokens, model
+        self.valid = self.valid or tokens is not None
+
+    def read(self, path):
+        """Take in what was added since the last time."""
+        with open(path, "rb") as f:
+            f.seek(self.offset)
+            for line in f:
+                if not line.endswith(b"\n"):
+                    break
+                self.offset += len(line)
+                if self.began is None and b'"timestamp"' in line[:4000]:
+                    m = re.search(rb'"timestamp":\s*"([^"]+)"', line)
+                    self.began = parse_time(m.group(1).decode(errors="replace")) if m else None
+                if not any(word in line for word in (b'"usage"', b'"total_token_usage"', b'"turn_context"')):
+                    continue
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(d, dict):
+                    self.clock = parse_time(d.get("timestamp")) or self.clock
+                    with contextlib.suppress(TypeError, AttributeError):        # odd numbers: skip the line
+                        self.take(d)
+
+    def take(self, d):
+        payload, message = d.get("payload"), d.get("message")
+        if d.get("type") == "turn_context" and isinstance(payload, dict):
+            self.model = payload.get("model") or self.model
+        elif d.get("type") == "event_msg" and isinstance(payload, dict):
+            info = payload.get("info") or {}
+            t = info.get("total_token_usage")
+            if t:
+                new = None                          # a total that drops, or a bad number: nobody knows what was used
+                with contextlib.suppress(TypeError, AttributeError):
+                    total = self.new_tokens(t, "input_tokens", "output_tokens", cached="cached_input_tokens")
+                    before, self.running, self.valid = self.running, total, True
+                    if before is None:              # a file that begins with an old total goes on from another one
+                        last = info.get("last_token_usage") or t
+                        before = max(0, total - self.new_tokens(last, "input_tokens", "output_tokens", cached="cached_input_tokens"))
+                    new = total - before if total >= before else None
+                if new != 0:
+                    self.note(("codex", self.offset), new, self.model)
+        elif isinstance(message, dict) and message.get("usage"):
+            key, tokens = message.get("id"), None
+            with contextlib.suppress(TypeError, AttributeError):
+                tokens = self.new_tokens(message["usage"], "input_tokens", "cache_creation_input_tokens", "output_tokens")
+            self.note(key if isinstance(key, (str, type(None))) else self.offset, tokens, message.get("model"))
+
+    @staticmethod
+    def new_tokens(usage, *names, cached=None):
+        """New tokens of a record. TypeError when one of its numbers can't be right."""
+        counts = [0 if usage.get(name) is None else usage[name] for name in (*names, cached)]
+        if not all(isinstance(n, int) and is_number(n) for n in counts) or cached and counts[-1] > counts[0]:
+            raise TypeError("not a number of tokens")
+        return sum(counts[:-1]) - counts[-1]
+
+
+def proto_fields(data):
+    """(number, wire type, value) of each field of a protobuf message. ValueError when it is damaged."""
+    i = 0
+
+    def varint():
+        nonlocal i
+        n = shift = 0
+        while True:
+            if i >= len(data) or shift > 63:
+                raise ValueError("damaged number")
+            byte = data[i]
+            n, shift, i = n | (byte & 127) << shift, shift + 7, i + 1
+            if byte < 128:
+                if n >> 64:
+                    raise ValueError("number too large")
+                return n
+    while i < len(data):
+        key = varint()
+        number, wire = key >> 3, key & 7
+        if not number or wire not in (0, 1, 2, 5):
+            raise ValueError("not a field")
+        if wire == 0:
+            yield number, wire, varint()
+            continue
+        size = varint() if wire == 2 else 8 if wire == 1 else 4
+        if i + size > len(data):
+            raise ValueError("cut off")
+        i += size
+        yield number, wire, data[i - size:i]
+
+
+def proto_get(data, number, wire, default=None):
+    """The last value of this field, as protobuf wants it. ValueError when it has another type."""
+    found = [(w, v) for n, w, v in proto_fields(data) if n == number]
+    if any(w != wire for w, _v in found):
+        raise ValueError("another layout")
+    return found[-1][1] if found else default
+
+
+class AgyLog:
+    """The same for a conversation of Antigravity: an SQLite file that it keeps writing. Its layout is not documented,
+    so what doesn't look as expected is unknown (tokens None), never 0. Only numbers and the model name are read."""
+    offset = 0
+    LARGEST = 32 << 20         # bytes of one record
+
+    def __init__(self):
+        self.began, self.total = None, 0
+        self.uses = {}             # number of the call -> [time, tokens, model, latest possible time]
+        self.last = self.inode = None               # the last call with a use: it is read again, its record may have grown
+        self.unknown_since = None                   # time from which something may be missing
+        self.again = False                          # worth another look in a moment: locked, or steps still to come
+        self.turns = None                           # turn -> time of its first step, for calls that don't name their steps
+        self.valid = True
+
+    def read(self, path):
+        """Take in the new calls. OSError when nothing at all is known."""
+        import sqlite3
+        self.turns = None
+        try:
+            with contextlib.closing(self.open(path)) as db:
+                self.take(db, os.stat(path).st_ino)
+        except (sqlite3.Error, OSError, ValueError, TypeError) as e:
+            self.again = "locked" in str(e) or "being changed" in str(e)
+            if self.inode is None:
+                raise OSError(f"can't read the tokens: {type(e).__name__}") from e
+            self.unknown_since = self.latest()
+
+    @staticmethod
+    def open(path):
+        """Read-only in the strict sense: mode=ro alone would create or change files beside the database."""
+        import sqlite3
+        from urllib.parse import quote
+        connect = lambda how: sqlite3.connect(f"file:{quote(path)}?mode=ro&{how}", uri=True, timeout=0.1)  # noqa: E731
+        if os.path.exists(path + "-journal"):
+            raise OSError("it is being changed")
+        if os.path.exists(path + "-wal"):
+            db = connect("readonly_shm=1")
+            try:
+                db.execute("SELECT 1 FROM sqlite_master").fetchone()
+                return db
+            except sqlite3.Error as e:
+                db.close()
+                if "unable to open" not in str(e) or os.path.exists(path + "-shm") or os.path.getsize(path + "-wal"):
+                    raise                       # locked, or new rows that can't be read without writing
+        return connect("immutable=1")           # nobody has it open
+
+    def latest(self):
+        return max([use[3] for use in self.uses.values()], default=0)
+
+    def take(self, db, inode):
+        rows = "SELECT idx, CASE WHEN length(data) <= ? THEN data END FROM gen_metadata WHERE idx >= ? ORDER BY idx"
+        first = db.execute(rows, (self.LARGEST, self.last or 0)).fetchone()
+        if self.last is not None and (inode != self.inode or not first or first[0] != self.last
+                                      or self.call(db, first[1])[0] not in (None, self.uses[self.last][0])):
+            self.__init__()                         # another database, or a conversation that was taken back and written over
+        uses = {n: use for n, use in self.uses.items() if self.last is not None and n < self.last}
+        before = max([use[3] for use in uses.values()], default=0)
+        waiting, last, expected = [], self.last, self.last or 0
+        for n, data in db.execute(rows, (self.LARGEST, self.last or 0)):
+            calls = [(k, None, None, None) for k in range(expected, min(n, expected + 1))]         # a gap: calls are missing
+            expected = n + 1
+            for n_, at, tokens, model in calls + [(n, *self.call(db, data))]:
+                if at is None:                      # its steps may still come
+                    waiting.append((n_, tokens, model))
+                    continue
+                for w, w_tokens, w_model in waiting:               # no, they don't: it was somewhere between its neighbors
+                    uses[w] = [before, w_tokens and None, w_model, max(at, before)]
+                waiting, before = [], max(at, before)
+                uses[n_] = [at, tokens, model, at]
+        used = [n for n, use in uses.items() if use[1] != 0]
+        self.last, self.inode, self.uses = max(used, default=None), inode, uses
+        self.unknown_since = before if any(tokens != 0 for _n, tokens, _m in waiting) else None
+        self.again = self.unknown_since is not None
+        self.total = sum(use[1] or 0 for use in uses.values())
+        self.began = min([use[0] for use in uses.values()], default=None)
+
+    def call(self, db, data):
+        """(time, tokens, model) of one model call; None for what can't be read."""
+        at = tokens = model = None
+        if isinstance(data, bytes):
+            with contextlib.suppress(ValueError):
+                at = self.time_of(db, data)
+            with contextlib.suppress(ValueError):
+                record = proto_get(data, 1, 2, b"")
+                usage = proto_get(record, 4, 2)
+                if usage:
+                    new, out, thought, said = (proto_get(usage, n, 0, 0) for n in (2, 3, 9, 10))
+                    tokens = new + out if thought + said == out else None
+                name = proto_get(record, 19, 2) or proto_get(record, 21, 2) or b""
+                model = "".join(c for c in name.decode()[:80] if c.isprintable()) or None
+        return at, tokens, model
+
+    def time_of(self, db, data):
+        """When its first step was made. Only the metadata of a step is read, never what was said."""
+        steps = []
+        for number, wire, value in proto_fields(data):
+            if number == 2:
+                steps += [value] if wire == 0 else [n for n in self.packed(value)]
+        if not steps:
+            return self.turn_times(db).get(proto_get(data, 4, 2))
+        rows = [db.execute("SELECT metadata FROM steps WHERE idx = ?", (n,)).fetchone() for n in steps if n < 1 << 63]
+        return min([at for at in (self.step_time(row[0]) for row in rows if row) if at], default=None)
+
+    @staticmethod
+    def step_time(metadata):
+        made = proto_get(metadata, 1, 2) if isinstance(metadata, bytes) else None
+        seconds = proto_get(made, 1, 0) if made else None
+        if not seconds:
+            return None
+        if not 1.5e9 < seconds < time.time() + 86400:
+            raise ValueError("not a time of a call")
+        return seconds + proto_get(made, 2, 0, 0) / 1e9
+
+    def turn_times(self, db):
+        """{turn: time of its first step}; read once for all calls."""
+        if self.turns is None:
+            self.turns = {}
+            for metadata, in db.execute("SELECT metadata FROM steps"):
+                with contextlib.suppress(ValueError):
+                    turn, at = proto_get(metadata, 12, 2) if isinstance(metadata, bytes) else None, self.step_time(metadata)
+                    if turn and at:
+                        self.turns[turn] = min(at, self.turns.get(turn, at))
+        return self.turns
+
+    @staticmethod
+    def packed(value):
+        """Numbers without field keys. Each gets one, so that one reader is enough."""
+        ends = [i + 1 for i, byte in enumerate(value) if byte < 128]
+        if not value or ends[-1:] != [len(value)]:
+            raise ValueError("damaged list")
+        return [proto_get(b"\x08" + value[a:b], 1, 0) for a, b in zip([0] + ends, ends)]
+
+
+SESSION_LOGS, LOGS_LOCK = {}, threading.Lock()         # path -> SessionLog or AgyLog; files are large, so each part is read once
+
+
+def parse_time(text):
+    try:
+        return datetime.fromisoformat(str(text).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def read_log(path):
+    """The up-to-date log of a file; hold LOGS_LOCK. Slow the first time: not for the window's own thread."""
+    log = SESSION_LOGS.get(path)
+    if not log or os.path.getsize(path) < log.offset:
+        log = SESSION_LOGS[path] = AgyLog() if path.endswith(".db") else SessionLog()
+    try:
+        log.read(path)
+    except OSError:
+        raise
+    except Exception as e:  # noqa: BLE001 - whatever is wrong with this file, the others must still be counted
+        del SESSION_LOGS[path]                      # it may be half read: start again next time
+        raise OSError(f"can't read the tokens: {type(e).__name__}") from e
+    return log
+
+
+def wait_for(path):
+    """A database that is locked or not complete yet gets about 2 seconds. Without the lock in between: others can count on."""
+    for _ in range(7):
+        with LOGS_LOCK, contextlib.suppress(OSError):
+            read_log(path)
+        log = SESSION_LOGS.get(path)
+        if not log or not log.again:
+            return
+        time.sleep(0.2)
+
+
+def session_uses(sids, owns=None, final=True):
+    """[(time, tokens, model, by a subagent, latest possible time, file)] of these sessions, or None when no file of them can be read.
+    owns(session, time): leave out what the conversation used while another pane had it.
+    final: the attempt is over, so say what may be missing (tokens None). While it runs, what is known will do."""
+    found, uses = False, {}
+    files = sorted({f: sid for sid in sids for f in TokenMeter.session_files(sid)}.items())
+    for path, _sid in files if final else []:
+        if path.endswith(".db"):
+            wait_for(path)
+    with LOGS_LOCK:
+        for path, sid in files:
+            try:
+                log = read_log(path)
+            except OSError as e:
+                if path.endswith(".db") or not isinstance(e, FileNotFoundError):
+                    found, uses[path] = True, (0, None, None, False, math.inf, path)
+                continue
+            found = found or log.valid or not final
+            if final and log.unknown_since is not None:
+                uses[path] = (log.unknown_since, None, None, False, math.inf, path)
+            for key, (at, tokens, model, *until) in log.uses.items():
+                until = until[0] if until else at
+                if owns and not owns(sid, at) and not owns(sid, until):
+                    continue
+                key = key if isinstance(key, str) else (path, key)
+                old = uses.get(key)        # a conversation that goes on in a new file repeats its messages there
+                uses[key] = (min(at, old[0]), max([n for n in (tokens, old[1]) if n is not None], default=None), model, old[3], min(at, old[0]), path) if old \
+                    else (at, tokens, model, "/subagents/" in path, until, path)
+    return list(uses.values()) if found else None
+
+
+def count_uses(uses, start, end):
+    """{"tokens", "models": {name: tokens}, "model"} from start until end. model: the main session's, "a + b" when it changed."""
+    models, main = {}, set()
+    inside = [u for u in uses or [] if u[0] < end and u[4] >= start]
+    for _at, tokens, model, sub, *_ in inside:
+        if tokens != 0 and isinstance(model, str) and model != "<synthetic>":
+            models[model] = models.get(model, 0) + (tokens or 0)
+            if not sub:
+                main.add(model)
+    name = " + ".join(sorted(main or models)) or None
+    idle = {u[5] for u in inside if u[5].endswith(".db")} - {u[5] for u in inside if u[1]}      # calls without any use: a new layout?
+    if uses is None or idle or any(u[1] is None for u in inside):
+        return {"tokens": None, "models": {}, "model": name}
+    return {"tokens": sum(u[1] for u in inside), "models": models, "model": name}
+
+
+def session_usage(sids, start, end):
+    """New tokens of these sessions between two moments. By time, so it survives restarts, /clear and resumed conversations."""
+    used = count_uses(session_uses(sids), start, end)
+    return {"tokens": used["tokens"], "models": used["models"]}
+
+
+def tools_between(tools, start, end):
+    """The tools a pane had in this time. tools: [(since when, name)], oldest first."""
+    return [tool for t, tool in tools if t <= start][-1:] + [tool for t, tool in tools if start < t < end]
+
+
+SESSION_FOLDERS = {"claude": "/.claude/", "codex": "/.codex/", "google": "/.gemini/"}
+
+
+def count_tool(tool, sids, start, end, tools=(), owns=None, final=True):
+    """count_uses for one attempt, with its tool: the one that got the text, else the first one seen.
+    Not counted: tools that report nothing, one whose session files aren't known yet, and work that two agents had a part in."""
+    seen = tools_between(tools, start, end)
+    tool = tool or (seen[0] if seen else None)
+    folder = SESSION_FOLDERS.get(tool)
+    sids = [sid for sid in sids if folder and any(folder in f for f in TokenMeter.session_files(sid))]
+    known = sids and set(seen) & set(TOOL_TITLES) <= {tool}
+    used = count_uses(session_uses(sids, owns, final) if known else None, start, end)
+    if tool == "google" and final and not used["model"] and not used["tokens"]:
+        used["tokens"] = None                       # finished without a single call: its conversation was not seen
+    return dict(used, tool=tool)
+
+
+def owner_of(claims, pane):
+    """owns(session, time) for a pane, by its number: a pane that is built again goes on with its conversation.
+    claims: session -> [(since when, pane)]: a conversation closed here and resumed there moves on."""
+    claims = {sid: list(c) for sid, c in claims.items()}
+
+    def owns(sid, at):
+        had = claims.get(sid) or [(0, pane)]
+        if all(q != pane for _t, q in had):     # only the task remembers that this pane had it, before all others
+            return at < had[0][0]
+        return ([q for t, q in had if t <= at] or [had[0][1]])[-1] == pane
+    return owns
+
+
 class TokenMeter:
-    """Tokens the agents of this window used: new input + output, without cheap cached re-reads.
-    Claude and Codex write them to their session files; Antigravity does not report any."""
+    """Tokens the agents of this window used. The tools write them to their session files."""
 
     def __init__(self):
         self.started = time.time()
-        self.files = {}            # path -> [offset, {message id: tokens}, baseline]
+        self.files = {}            # path -> (its log, tokens it had before this window)
         self.zero = 0
         self.total = 0
 
@@ -2688,47 +3640,21 @@ class TokenMeter:
         home = os.path.expanduser("~")
         claude = glob.glob(f"{home}/.claude/projects/*/{sid}.jsonl")
         return claude + [f for c in claude for f in glob.glob(c[:-6] + "/subagents/*.jsonl")] \
-            + glob.glob(f"{home}/.codex/sessions/*/*/*/rollout-*{sid}.jsonl")
+            + glob.glob(f"{home}/.codex/sessions/*/*/*/rollout-*{sid}.jsonl") \
+            + glob.glob(f"{home}/.gemini/antigravity-cli/conversations/{sid}.db")
 
     def scan(self, sessions):
         """Runs in a thread; reads only what was added since the last time."""
-        for path in {f for sid in sessions for f in self.session_files(sid)}:
-            first = path not in self.files
-            offset, seen, base = self.files.get(path, [0, {}, 0])
-            began = None
-            try:
-                with open(path, "rb") as f:
-                    f.seek(offset)
-                    for line in f:
-                        if not line.endswith(b"\n"):
-                            break
-                        offset += len(line)
-                        if first and began is None and b'"timestamp"' in line[:4000]:
-                            m = re.search(rb'"timestamp":\s*"([^"]+)"', line)
-                            if m:
-                                began = datetime.fromisoformat(m.group(1).decode().replace("Z", "+00:00")).timestamp()
-                        if b'"usage"' not in line and b'"total_token_usage"' not in line:
-                            continue
-                        try:
-                            d = json.loads(line)
-                        except ValueError:
-                            continue
-                        if d.get("type") == "event_msg":
-                            t = ((d.get("payload") or {}).get("info") or {}).get("total_token_usage")
-                            if t:              # codex: running total
-                                seen["codex"] = t.get("input_tokens", 0) - t.get("cached_input_tokens", 0) + t.get("output_tokens", 0)
-                            continue
-                        m = d.get("message")
-                        u = m.get("usage") if isinstance(m, dict) else None
-                        if u:                  # claude repeats a message while it streams: count each id once
-                            seen[m.get("id")] = (u.get("input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0) \
-                                + (u.get("output_tokens") or 0)
-            except OSError:
-                continue
-            if first and began is not None and began < self.started - 5:
-                base = sum(seen.values())      # a resumed conversation: its past doesn't count
-            self.files[path] = [offset, seen, base]
-        self.total = sum(sum(seen.values()) - base for _o, seen, base in list(self.files.values()))
+        with LOGS_LOCK:
+            for path in {f for sid in sessions for f in self.session_files(sid)}:
+                try:
+                    log = read_log(path)
+                except OSError:
+                    continue
+                base = self.files[path][1] if path in self.files else \
+                    log.total if log.began is not None and log.began < self.started - 5 else 0   # a resumed conversation: its past doesn't count
+                self.files[path] = (log, base)
+            self.total = sum(log.total - base for log, base in self.files.values())
 
 
 def short_number(n):
@@ -2936,7 +3862,7 @@ class TaskBoard(Gtk.ScrolledWindow):
         self.listed = ready
         needs += [("review", p, (p.work, p.recommended)) for p in ready]
         state = ([(k, p.idx, x, (by_pane.get(p.idx + 1).d["state"] if by_pane.get(p.idx + 1) else "")) for k, p, x in needs],
-                 [(t.path, t.d["state"], t.d.get("tries"), t.reported()) for t in tasks])
+                 [(t.path, t.d["state"], t.d.get("tries"), t.reported(), spent_words(t.d, app.live.get(t.key))) for t in tasks])
         if state == self.state:
             return
         self.state = state
@@ -2965,8 +3891,11 @@ class TaskBoard(Gtk.ScrolledWindow):
             color = {"ok": "#93a979", "bad": "#d0705c"}.get(color) or THEME[color]
             pane = next((p for p in app.panes if p.idx + 1 == t.d["pane"]), None)
             detail = f"{t.d['who']} · {word}" + (f" · retry {t.d['tries']}" if t.d.get("tries") else "")
+            if t.d.get("over_budget"):
+                detail = f"{t.d['who']} · over budget"
             if t.d["state"] == "waiting":
                 detail += " for " + ", ".join(os.path.basename(a) for a in t.d["after"])
+            detail += spent_words(t.d, app.live.get(t.key) if t.d["state"] in ("working", "checking") else None)
             self.row(box, dot, color, os.path.relpath(t.path, app.boss_folder()).replace(".tasks/", ""), detail, pane,
                      [("OPEN", lambda t=t: app.view_file(t.report if os.path.exists(t.report) else t.path))])
         if not tasks:
@@ -3052,6 +3981,11 @@ class Pane:
         self.last_output = time.monotonic()
         self.last_sent, self.queue = 0.0, []
         self.turn, self.turn_at, self.session = None, 0.0, None     # working | done | approval (None: unknown)
+        self.promised = {}                              # tasks that were handed out to this pane, typed or not
+        self.sessions, self.tasks = {}, {}      # session id -> first seen; task key -> last typed
+        self.tools, self.looked, self.current = [], 0.0, None       # [(since when, tool)]; last look; its conversation now
+        self.hidden = None                              # (tool, pgid) of an agent whose session a thread has to look for
+        self.found = (None, None, None)                 # what it found: (hidden, pid, session)
         self.window = None  # set while detached
 
         self.slot = Gtk.Box()  # cell in the layout: holds body or placeholder
@@ -3386,6 +4320,7 @@ class Pane:
         return spec
 
     def info(self):
+        self.see_session()
         fg = self.foreground()
         return {"pane": self.idx + 1, "name": self.name.lower(),
                 "state": "running" if fg else "idle",
@@ -3393,9 +4328,49 @@ class Pane:
                 "role": self.role, "team": self.team, "queued": len(self.queue), "label": (self.callsign or "").lower(),
                 "command": " ".join(fg[1])[:80] if fg else "",
                 "cwd": self.live_cwd(), "detached": bool(self.window), "view": self.view,
-                "turn": self.turn, "turn_at": self.turn_at,
+                "turn": self.turn, "turn_at": self.turn_at, **self.work_log(),
                 "asking": any(q["pane"] is self and not q["answer"] for q in self.app.questions.values()),
                 "quiet_seconds": round(self.quiet(), 1)}
+
+    def work_log(self):
+        """What counting needs: when each task was typed, the conversations and the tools this pane has had."""
+        return {"tasks": dict(self.tasks), "sessions": list(self.sessions), "tools": list(self.tools)}
+
+    def see_session(self):
+        """Remember every conversation and every tool of this pane, with the time. Quick: it runs in the window's own thread."""
+        fg, now = self.foreground(), time.time()
+        if fg:
+            since = min(now, max(self.looked, process_start(fg[0]) or now))      # a new program: since it was started
+            tool = tool_name(fg[1])
+            if tool and (not self.tools or self.tools[-1][1] != tool):
+                self.tools = self.tools[-99:] + [(since, tool)]
+            sid, (agent, pid, found) = None, self.found
+            if tool == "claude":
+                sid = claude_session(fg[0])
+            elif tool == "codex":
+                sid = codex_session(fg[0]) or codex_session(pid)
+            elif agent == (tool, fg[0]):
+                sid = found
+            self.hidden = (tool, fg[0]) if tool == "google" or tool == "codex" and not sid else None
+            if sid:
+                self.saw_session(sid, since)
+        if not fg or not sid:
+            self.current = None                 # when it takes a conversation up again, that one is its own again
+        self.looked = now
+
+    def saw_session(self, sid, since):
+        self.sessions.setdefault(sid, since)
+        if sid != self.current:
+            self.current, claims = sid, self.app.claims.setdefault(sid, [])
+            if not claims or claims[-1][1] != self.idx:
+                claims.append((since, self.idx))
+
+    def type_entry(self, entry):
+        """Type a waiting message; for a task this is the moment its attempt begins."""
+        if entry.get("task"):
+            self.see_session()
+            self.tasks[str(entry["task"])] = time.time()
+        self.send_text(entry["text"])
 
     def set_turn(self, turn):
         if turn != self.turn:
@@ -3889,6 +4864,8 @@ class Mosaic(Gtk.Window):
         self.connect("focus-in-event", lambda *_: (self.set_urgency_hint(False), False)[1])
         self.tokens, self.sessions, self.budget, self.warned = TokenMeter(), set(), None, 0
         self.scanning = self.counting = False
+        self.claims = {}                                # conversation -> [(since when, index of the pane)]
+        self.live, self.task_warned = {}, {}            # task key -> count of its running attempt; hand-out -> warned level
         self.jobs, self.git_lock = queue.Queue(), threading.Lock()
         threading.Thread(target=self.job_loop, daemon=True).start()
         write_hooks()
@@ -4143,7 +5120,7 @@ class Mosaic(Gtk.Window):
             with open(path) as f:
                 data = json.load(f)
             return path, data if isinstance(data, dict) else {}
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return path, {}
 
     @staticmethod
@@ -4155,7 +5132,7 @@ class Mosaic(Gtk.Window):
 
     def refresh_allow_ui(self):
         _, data = self._load_allowed_checks()
-        count = sum(len(v) for v in data.values() if isinstance(v, list))
+        count = sum(len(saved_checks(data, project)) for project in data)
         ctx, rules = self.allow_btn.get_style_context(), f"{count} saved check{'s' if count != 1 else ''}"
         if self.strict_checks:
             ctx.remove_class("on")
@@ -4179,7 +5156,7 @@ class Mosaic(Gtk.Window):
                                 self.refresh_allow_ui(), pop.popdown()),
                        icon="security-high-symbolic" if self.strict_checks else "security-medium-symbolic",
                        into=box)
-        entries = [(proj, cmd) for proj, cmds in data.items() if isinstance(cmds, list) for cmd in cmds]
+        entries = [(proj, cmd) for proj in data for cmd in saved_checks(data, proj)]
         if not entries:
             note = Gtk.Label(xalign=0)
             note.get_style_context().add_class("menu-hint")
@@ -4219,7 +5196,7 @@ class Mosaic(Gtk.Window):
 
     def _remove_allowed_check(self, path, proj, cmd):
         _, data = self._load_allowed_checks()
-        if proj in data and cmd in data[proj]:
+        if cmd in saved_checks(data, proj):
             data[proj] = [c for c in data[proj] if c != cmd]
             if not data[proj]:
                 del data[proj]
@@ -4449,6 +5426,18 @@ class Mosaic(Gtk.Window):
     def job(self, fn, done=None):
         """Run fn in the worker thread, then done(error, result) in the window's thread."""
         self.jobs.put((fn, done))
+
+    @staticmethod
+    def in_thread(fn, done):
+        """Like job, for work that needn't wait for git."""
+        def work():
+            error = result = None
+            try:
+                result = fn()
+            except Exception as e:  # noqa: BLE001
+                error = str(e) or type(e).__name__
+            GLib.idle_add(lambda: (done(error, result), False)[1])
+        threading.Thread(target=work, daemon=True).start()
 
     def job_loop(self):
         while True:
@@ -4736,9 +5725,8 @@ class Mosaic(Gtk.Window):
         entry.get_style_context().add_class("setup-entry")
 
         def typed(*_):
-            m = re.match(r"^\s*([\d.]+)\s*([kKmM]?)\s*$", entry.get_text())
-            if m and float(m.group(1)) > 0:
-                choose(int(float(m.group(1)) * {"k": 1e3, "m": 1e6}.get(m.group(2).lower(), 1)))
+            with contextlib.suppress(ValueError):
+                choose(parse_budget(entry.get_text()))
         entry.connect("activate", typed)
         box.pack_start(entry, False, False, 4)
         self.menu_item("No budget", "", lambda: choose(None), icon="window-close-symbolic", into=box)
@@ -4749,8 +5737,7 @@ class Mosaic(Gtk.Window):
             self.refresh_controls()
         self.menu_item("Count from zero again", "", zero, icon="view-refresh-symbolic", into=box)
         note = Gtk.Label(xalign=0, wrap=True, max_width_chars=32)
-        note.set_markup(tracked("When it is used up no new tasks are handed out. Running agents finish. Antigravity is not "
-                                "counted: it reports no tokens.", THEME["faint"], size="x-small", weight="normal", spacing=300))
+        note.set_markup(tracked("When it is used up no new tasks are handed out. Running agents finish.", THEME["faint"], size="x-small", weight="normal", spacing=300))
         note.get_style_context().add_class("menu-hint")
         box.pack_start(note, False, False, 0)
         box.show_all()
@@ -4758,30 +5745,49 @@ class Mosaic(Gtk.Window):
 
     def count_tokens(self):
         for p in self.panes:
-            fg = p.foreground() if not p.session else None
-            sid = p.session or (fg and (claude_session(fg[0]) or codex_session(fg[0])))
-            if sid:
-                self.sessions.add(sid)
-        if self.scanning or not self.sessions:
+            p.see_session()
+            self.sessions.update(p.sessions)
+        if self.scanning or not (self.sessions or any(p.tasks or p.hidden for p in self.panes)):
             return
         self.scanning = True
-        sessions = set(self.sessions)
+        sessions, folder = set(self.sessions), self.boss_folder()
+        panes = {p.idx + 1: dict(p.work_log(), owns=owner_of(self.claims, p.idx)) for p in self.panes}
+        hidden = [(p, p.hidden) for p in self.panes if p.hidden]
 
         def scan():
-            try:
-                self.tokens.scan(sessions)
-            finally:
-                GLib.idle_add(lambda: (done(), False)[1])
+            for p, agent in hidden:
+                p.found = (agent, *find_session(*agent))        # the next look at the pane takes it from there
+            self.tokens.scan(sessions)
+            return running_counts(folder, panes)
 
-        def done():
+        def done(error, result):
             self.scanning = False
+            for p, _agent in hidden:
+                p.see_session()
+            if error:
+                print("mosaic-term: counting tokens:", error, file=sys.stderr)
+            self.live = {t.key: live for t, live in result or []}
+            for t, live in result or []:
+                self.warn_task(t, live)
             self.refresh_controls()
             if self.budget:
                 level = 2 if self.over_budget() else 1 if self.tokens.used() > 0.8 * self.budget else 0
                 if level > self.warned:
                     self.warned = level
                     self.attention("Token budget used up: no new tasks" if level == 2 else "80% of the token budget is used")
-        threading.Thread(target=scan, daemon=True).start()
+        self.in_thread(scan, done)
+
+    def warn_task(self, task, live):
+        """Budget of one task: tell you at 80% and when it is used up, once each. The agent goes on."""
+        budget = task.d.get("budget")
+        if not budget:
+            return
+        tokens = budget_spent(task.d, live)[0]
+        level, hand_out = 2 if tokens >= budget else 1 if tokens >= 0.8 * budget else 0, (task.key, task.d.get("given"))
+        if level > self.task_warned.get(hand_out, 0):
+            self.task_warned[hand_out] = level
+            self.attention(f"{task.d['who']}: " + ("budget used up" if level == 2 else "80% of the budget is used")
+                           + f" ({budget_used(task.d, live)}), {os.path.basename(task.path)}")
 
     # --------------------------------------------------------------- autosave --
     def autosave(self, closing=False):
@@ -5537,7 +6543,7 @@ class Mosaic(Gtk.Window):
             print("mosaic-term: spool:", e, file=sys.stderr)
 
     def answer(self, req, reply):
-        """Handle a request; git work goes to the worker thread so the window never freezes."""
+        """Handle a request; slow work goes to the worker thread so the window never freezes."""
         try:
             resp = self.handle(req)
         except Exception as e:  # noqa: BLE001
@@ -5545,14 +6551,14 @@ class Mosaic(Gtk.Window):
         if isinstance(resp, dict):
             reply(resp)
             return
-        work, finish = resp
+        work, finish, run = (*resp, self.job)[:3]
 
         def done(error, result):
             try:
                 reply({"ok": False, "error": error} if error else dict(finish(result), ok=True))
             except Exception as e:  # noqa: BLE001
                 reply({"ok": False, "error": str(e)})
-        self.job(work, done)
+        run(work, done)
 
     def on_client(self, _service, conn, _source):
         def reply(resp):
@@ -5569,6 +6575,26 @@ class Mosaic(Gtk.Window):
             return True
         self.answer(req, reply)
         return True
+
+    def window_id(self):
+        return f"{os.getpid()} {start_ticks(os.getpid())} {id(self)}"
+
+    def other_window(self, window):
+        """Is this the id of another window that is still open? The tasks of a closed one go on in this one."""
+        pid, ticks = [*str(window).split(), "", ""][:2]
+        return window != self.window_id() and pid.isdigit() and str(start_ticks(pid)) == ticks
+
+    def pane_for(self, req):
+        """The pane of a request about a task ("task", or "about" for a reminder). Refused when the task was handed out by another
+        window, or when its pane was closed and a new one has the number now."""
+        if req.get("window") and self.other_window(req["window"]):
+            raise ValueError("this task was handed out by another window")
+        p, key = self.find_pane(req.get("pane")), req.get("task") or req.get("about")
+        if key and req.get("window") == self.window_id() and key not in p.tasks and key not in p.promised:
+            p.see_session()
+            if not set(req.get("sessions") or []) & set(p.sessions):
+                raise ValueError(f"no pane has this task any more: {p.idx + 1} is a new one")
+        return p
 
     def find_pane(self, ref):
         ref = str(ref).strip().lower()
@@ -5588,22 +6614,51 @@ class Mosaic(Gtk.Window):
                 i["team_quiet"] = min([i["quiet_seconds"]] + team)
             return {"ok": True, "panes": infos}
         if cmd == "send":
-            p = self.find_pane(req.get("pane"))
+            p = self.pane_for(req)
             if req.get("queue") and p.is_idle():
                 raise ValueError(f"no agent is running in pane {p.idx + 1}, only a shell: start one first")
+            same = [m for m in p.queue if req.get("task") and m.get("task") == req["task"]]    # handed out again: only the newer text counts
+            if req.get("task"):                         # and only in the pane that has it now
+                for q in self.panes:
+                    if q is not p:
+                        q.queue = [m for m in q.queue if m.get("task") != req["task"]]
             if req.get("queue") and not p.free():       # Pi's follow-up queue: delivered when it goes quiet
-                p.queue.append({"text": req.get("text", "")})
-                return {"ok": True, "pane": p.idx + 1, "queued": True}
+                if same:
+                    same[0]["text"] = req.get("text", "")
+                else:
+                    p.queue.append({"text": req.get("text", ""), "task": req.get("task")})
+                p.see_session()
+                return {"ok": True, "pane": p.idx + 1, "queued": True, "sessions": list(p.sessions), "window": self.window_id()}
             if p.turn == "approval":
                 raise ValueError(f"pane {p.idx + 1} is waiting for the user's approval; nothing sent")
+            if req.get("task"):
+                p.queue = [m for m in p.queue if m not in same]
+                p.type_entry(req)
+                return {"ok": True, "pane": p.idx + 1, "typed": p.tasks[str(req["task"])], "sessions": list(p.sessions),
+                        "tool": p.tools[-1][1] if p.tools else None, "window": self.window_id()}
             p.send_text(req.get("text", ""), req.get("enter", True))
             return {"ok": True, "pane": p.idx + 1}
         if cmd == "pane":
-            return {"ok": True, "info": self.find_pane(req.get("pane")).info()}
+            p = self.find_pane(req.get("pane"))
+            if req.get("task"):                # it is about to be handed out to this pane, perhaps later
+                p.promised[str(req["task"])] = time.time()
+            return {"ok": True, "info": p.info(), "window": self.window_id()}
         if cmd == "budget":
             return {"ok": True, "over": self.over_budget()}
-        if cmd == "prepare":                   # bring its own copy up to date before a task
+        if cmd == "usage":                     # what a task has used; reading the files takes a while, so not here
             p = self.find_pane(req.get("pane"))
+            p.see_session()
+            start, end, tools = float(req.get("start") or 0), float(req.get("end") or time.time()), list(p.tools)
+            sids, owns = join([str(s) for s in req.get("sessions") or []], p.sessions), owner_of(self.claims, p.idx)
+            hidden, tool, final = p.hidden, str(req["tool"]) if req.get("tool") else None, not req.get("live")
+
+            def count():
+                more = [find_session(*hidden)[1]] if hidden else []
+                known = join(sids, filter(None, more))
+                return dict(count_tool(tool, known, start, end, tools, owns, final), sessions=known)
+            return count, dict, self.in_thread
+        if cmd == "prepare":                   # bring its own copy up to date before a task
+            p = self.pane_for(req)
             if not p.copy:
                 return {"ok": True, "notes": [], "copy": None, "root": None, "left_out": False}
             copy = p.copy
@@ -5650,7 +6705,8 @@ class Mosaic(Gtk.Window):
                 return {"text": f"{n} file(s) of {self.pane_label(p).lower()} are now in the project, uncommitted"}
             return p.copy.accept, accepted
         if cmd == "check_ok":
-            return {"ok": True, "answer": self.check_allowed(str(req.get("check", "")), str(req.get("cwd", "")))}
+            where = os.path.realpath(str(req.get("cwd", "")))
+            return {"ok": True, "answer": self.check_allowed(str(req.get("check", "")), where), "cwd": where}
         if cmd == "read":
             p = self.find_pane(req.get("pane"))
             return {"ok": True, "pane": p.idx + 1, "text": p.read_lines(int(req.get("lines", 40)))}
@@ -5690,6 +6746,7 @@ class Mosaic(Gtk.Window):
     def on_signal(self, p, event, session):
         if session and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", str(session)):     # it ends up in a command line
             p.session = str(session)
+            p.saw_session(p.session, time.time())
         before, since = p.turn, time.time() - p.turn_at
         p.set_turn({"start": "done", "prompt": "working", "stop": "done", "approval": "approval"}.get(event, p.turn))
         boss = p.role in (None, "hyper") or (p.role == "lead" and self.layout_theme not in SUPER)
@@ -5754,16 +6811,13 @@ class Mosaic(Gtk.Window):
         """yes | no | ask. A check is a shell command written by an agent: you approve it, or AUTO-ALLOW does."""
         root = project_root(cwd)
         key = (root, command)
-        if not self.strict_checks:             # AUTO-ALLOW ON: never a window. What you refused stays refused
-            return "no" if key in self.refused else "yes"
+        if key in self.refused:
+            return "no"
         if key in self.once_allowed:
             self.once_allowed.discard(key)
             return "yes"
-        if key in self.refused:
-            return "no"
         _, allowed = self._load_allowed_checks()
-        rules = allowed.get(root)
-        if isinstance(rules, list) and any(isinstance(c, str) and c == command for c in rules):
+        if command in saved_checks(allowed, root) or not self.strict_checks:       # AUTO-ALLOW ON: never a window
             return "yes"
         if key not in self.asking:
             self.asking.add(key)
@@ -5783,16 +6837,15 @@ class Mosaic(Gtk.Window):
                     return
                 if r == Gtk.ResponseType.ACCEPT:
                     p_cur, cur = self._load_allowed_checks()
-                    rules = cur.get(root) if isinstance(cur.get(root), list) else []
-                    if command not in rules:
-                        rules.append(command)
-                    cur[root] = rules
+                    if command not in saved_checks(cur, root):
+                        cur[root] = listed(cur.get(root)) + [command]
                     self._save_allowed_checks(p_cur, cur)
                     self.refresh_allow_ui()
                 elif r == Gtk.ResponseType.OK:
                     self.once_allowed.add(key)
                 else:
                     self.refused.add(key)
+                    self.once_allowed.discard(key)
                 d.destroy()
             d.connect("response", answer)
             self.check_windows = [w for w in getattr(self, "check_windows", []) if w.get_visible()] + [d]
@@ -6243,7 +7296,7 @@ class Mosaic(Gtk.Window):
             if p.turn and p.is_idle():
                 p.set_turn(None)               # the agent has exited
             if p.queue and p.free() and not p.is_idle():
-                p.send_text(p.queue.pop(0)["text"])
+                p.type_entry(p.queue.pop(0))
         self.beat = getattr(self, "beat", 0) + 1
         if self.beat % 5 == 2:
             self.count_changes()

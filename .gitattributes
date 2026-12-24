@@ -1,0 +1,23 @@
+# Default: auto-detect text files and normalize line endings
+* text=auto
+
+# Shell scripts and CLI executables: always LF (prevents CRLF breaks in WSL/macOS/Linux)
+install.sh text eol=lf
+install-macos.sh text eol=lf
+*.sh text eol=lf
+bin/* text eol=lf
+
+# Text sources, docs, and config files: always LF
+*.py text eol=lf
+*.md text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.json text eol=lf
+*.svg text eol=lf
+
+# Binary assets: never modify line endings
+*.mp4 binary
+*.gif binary
+*.png binary
+*.jpg binary
+*.ico binary

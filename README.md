@@ -82,6 +82,9 @@ Tasks are plain Markdown files (typically under `.tasks/`), sent with `mosaic ta
 - `Freeze:` — records SHA-256 hashes of protected files (such as existing tests) before the task starts. If any frozen file changes, Mosaic rejects the task immediately.
 - `After:` — holds a task until the named parent task completes, then delivers the parent's `.done.md` report along with the task (carrying over unaccepted work when own copies are enabled).
 - `Check:` — a shell command that must exit 0 before the task counts as done (900-second timeout). Failures bounce back to the worker up to 2 retries (3 attempts total) without waking the lead or orchestrator.
+- `Budget:` — for example `200k`: a limit on the task's new tokens over all attempts. Mosaic tells you at 80 % and, once it is used up, does not send a failed check back again. It never stops a running agent.
+
+`mosaic task costs` shows, for each tool and model, how many tasks passed, how many at the first try, and the tokens per passed task, failed attempts included. Tokens are new input plus output, without cached re-reads, and not money. Claude Code, Codex and Antigravity are counted; when a session cannot be read, the task is marked as not counted. Work of Antigravity's subagents is not included.
 
 Because `Check:` runs shell commands proposed by agents, Mosaic requires approval by default (**strict mode**, shown as `AUTO-ALLOW OFF` in the bottom bar). Each new check offers **Refuse**, **Allow once** (runs once without saving), or **Always allow**. In strict mode, **Always allow** saves the exact `(project, command)` pair in `~/.config/mosaic-term/allowed-checks.json` so that exact command runs without asking again in that project, while every other command still asks; refusing a check in the current session overrides a saved rule. The `AUTO-ALLOW` button shows and removes saved rules, and switching it **ON** runs every check without asking (except those you refused), so use it only in projects you trust.
 
@@ -105,7 +108,8 @@ Every pane talks to the running window through `mosaic` (over a per-window Unix 
 | `mosaic wait PANE [PANE ...] [--quiet S] [--timeout S]` | Block until the listed panes stay quiet for `S` seconds (defaults: `--quiet 20`, `--timeout 100`). |
 | `mosaic task send PANE FILE.md [--force]` | Hand a task file to an agent pane (validating `Files:`, `After:`, and `Freeze:`). |
 | `mosaic task wait [FILE.md ...] [--timeout S]` | Wait for open tasks, run approved `Check:` commands, retry failures automatically, and print reports (exits `2` on timeout, default `100`s). |
-| `mosaic task list` | Show the current state (`waiting`, `working`, `checking`, `passed`, `reported`, `failed`) of all project tasks. |
+| `mosaic task list` | Show the current state (`waiting`, `working`, `checking`, `passed`, `reported`, `failed`), tokens and model of all project tasks. |
+| `mosaic task costs` | Compare tokens per finished task for each tool and model. |
 | `mosaic ask "question" [--to PANE]` | Ask the agent above you (worker → lead → hyper) and wait for a reply; late answers arrive as messages. |
 | `mosaic reply ID "answer"` | Answer an incoming question by its numeric ID. |
 | `mosaic changes PANE` | Show changed files and diff for a pane (from its own copy when `OWN COPY` is on, otherwise the git repo). |
@@ -139,6 +143,11 @@ User configuration lives in `~/.config/mosaic-term/`: role prompts (`hyper.md`, 
 - **Task guardrails**: `Files:` blocks overlapping concurrent tasks on the same paths, `Freeze:` checks file hashes so protected files cannot be altered to pass a check, and `OWN COPY` isolates worker edits in detached git worktrees until accepted.
 - **Not a sandbox**: all panes run as your user and share one local control socket. Roles organize cooperating agents; they do not contain a malicious one.
 - **Local state stays out of git**: `.gitignore` excludes `sessions/`, `allowed-checks.json`, `claude-hooks.json`, `.tasks/`, `.mosaic/`, backups, and `.env`/key files.
+
+## Updating from an older version
+
+- Checks you saved earlier with **Always allow** become active: they run without asking in their project. Look at the list behind the `AUTO-ALLOW` button after the update and remove what you no longer want.
+- To go back to an older version in a project without git, close Mosaic and move that project's `.mosaic/tasks` folder aside first.
 
 ## Requirements and known limits
 

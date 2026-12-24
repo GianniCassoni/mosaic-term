@@ -4,6 +4,7 @@ Everything is a function of time: frame(t) is the whole picture of the SVG at se
 the film, which tells the same story between two rests on the logo. Panes move as in motion.py: every edge on its own.
 `python3 orchestrator.py` tests the choreography.
 """
+import itertools
 import math
 import sys
 from pathlib import Path
@@ -24,8 +25,9 @@ TEAM = ("mauve", "sand", "teal", FOURTH)        # from top to bottom
 # The story, in seconds of the SVG
 COME, PLUS, MINUS = 0.9, 2.1, 7.95              # the pointer appears; clicks on + and -
 ADD, REMOVE = PLUS + 0.1, MINUS + 0.12          # the panes start to move
-SEND, WORK, APART, WAY = 3.8, 0.75, 0.14, 0.8  # first task leaves; time to work; from one worker to the next; one trip
+SEND, WORK, APART, WAY = 3.8, 0.75, 0.12, 0.8  # first task leaves; time to work; from one worker to the next; one trip
 BACK = SEND + WAY + WORK                        # the first tick leaves
+HOME = BACK + 3 * APART + WAY + 0.4             # all four ticks have been seen together and are gone
 MOVE = 1.15                                     # seconds of one edge when a worker comes or goes
 # The film before and after it
 OPEN, CLOSE, LONG = 0.8, 11.7, 1.45             # the logo opens, closes again; seconds of one edge
@@ -35,6 +37,7 @@ FILM_BLINKS = (0.2, 2.4) + tuple(t + SHIFT for t in BLINKS[1:6]) + (13.3,)
 # The buttons, as distance from clay's top right corner; on the line of the prompt
 LINE_Y = 22 * SCALE
 PLUS_X, DIGIT_X, MINUS_X = -55, -118, -181
+PLACES = [(513, y) for y in (210, 270, 330, 390)]       # where the pieces of the four workers start and end in the orange pane
 ARM = 9.5                                       # half a sign without its round end
 SIGNS = {"minus": ((-ARM, 0), (ARM, 0)), "plus": ((-ARM, 0), (ARM, 0), (0, 0), (0, -ARM), (0, ARM))}
 STROKE = 5
@@ -91,6 +94,8 @@ def pane(name, t, film=False):
         a, b, origin = before[name][i], after[name][i], (before[CLAY][i % 2] + after[CLAY][i % 2]) / 2
         late = min(max((a + b) / 2 - origin, 0) * motion.DELAY * (motion.CALM if passing else 1), 0.15)
         out.append(travel(a, passing and passing[name][i], b, progress((t - start - late) / seconds), most) + (more if i > 1 else -more))
+    if name == FOURTH and passing is None:                  # opens and closes with the same round corners
+        return out, FOUR[FOURTH][4]
     p = min(max(progress((t - start) / seconds), 0), 1)
     return out, before[name][4] + (after[name][4] - before[name][4]) * p
 
@@ -146,21 +151,22 @@ def pointer_at(s):
 
 
 def road(n, p):
-    """From the orchestrator's center line to the center line of worker n: along the orange pane, then across the gap."""
-    x1, y1 = THREE[CLAY][2] - 48, (THREE[CLAY][1] + THREE[CLAY][3]) / 2
+    """From the place of worker n in the orange pane to its own center line: along the orange pane, then across the gap."""
+    x1, y1 = PLACES[n]
     x2, y2 = FOUR[TEAM[n]][0] + 84, (FOUR[TEAM[n]][1] + FOUR[TEAM[n]][3]) / 2
     return x1 + (x2 - x1) * p * p, y1 + (y2 - y1) * (1 - (1 - p) ** 2)
 
 
 def pieces_at(s):
-    """The tasks and ticks: a task travels to its worker and stays while it is worked on, then the tick takes its place and returns."""
+    """The tasks and ticks: a task travels to its worker and stays while it is worked on, then the tick takes its place and returns.
+    The ticks wait for each other and fade together."""
     out = {}
     for n in range(4):
         go, back = SEND + APART * n, BACK + APART * n
         there, home = (min(max((s - start) / WAY, 0), 1) for start in (go, back))
         x, y = road(n, bezier(there, (0.35, 0, 0.3, 1)) if there < 1 else 1)
         done = back - 0.32                                  # the task turns into a tick
-        for kind, come, leave in (("task", go - 0.08, done), ("tick", done + 0.02, back + WAY + 0.08)):
+        for kind, come, leave in (("task", go - 0.08, done), ("tick", done + 0.02, HOME)):
             shown = fade(s, come, leave, 0.14)
             if kind == "tick":
                 x, y = road(n, 1 - bezier(home, (0.35, 0, 0.3, 1)) if home < 1 else 0)
@@ -343,7 +349,7 @@ def make_orchestrator(folder):
 def check_version(film):
     """No overlaps, everything in the card, nothing covers a word, the loop closes."""
     name, length = ("film", FILM_DURATION) if film else ("svg", DURATION)
-    close, edge, free = (1e9, 0, ""), 1e9, (1e9, 0, "")
+    close, edge, free, apart, together = (1e9, 0, ""), 1e9, (1e9, 0, ""), (1e9, 0, ""), 0
     before = frame(0, film)
     for n in range(round(length * 120) + 1):
         t = n / 120
@@ -356,6 +362,7 @@ def check_version(film):
                 close = min(close, (max(motion.apart(a, b)), t, f"{a['id']} and {b['id']}"))
             if words and words[-1]["words"] == WORD["words"]:
                 assert x2 < words[-1]["x"] - 20, f"{a['id']} reaches the word at {t:.2f}"
+        pieces, ticks = {}, 0
         for mark in picture["marks"]:
             if not mark["opacity"]:
                 continue
@@ -369,13 +376,20 @@ def check_version(film):
                     wide = w.get("length", 0.62 * w["size"] * len(w["words"]))
                     word = {"x": w["x"] - wide / 2, "y": w["y"] - 0.75 * w["size"], "w": wide, "h": 0.8 * w["size"]}
                     free = min(free, (max(motion.apart(box, word)), t, f"{mark['id']} and {w['words']}"))
+                if not mark["id"].startswith("pointer"):
+                    pieces.setdefault(mark["id"].split()[0], box)       # the first mark of a thing is its largest
+                    ticks += mark["id"].endswith("box") and mark["opacity"] == 1 and abs(box["x"] + box["w"] / 2 - PLACES[0][0]) < 2
+        together += (ticks == 4) / 120
+        for one, two in itertools.combinations(pieces, 2):
+            if one[4:] != two[4:]:                          # a tick takes the place of its own task
+                apart = min(apart, (max(motion.apart(pieces[one], pieces[two])), t, f"{one} and {two}"))
         for a, b in zip(before["rects"], picture["rects"]):
             assert not (a["opacity"] and b["opacity"]) or max(abs(a[k] - b[k]) for k in "xywh") < 40, f"{a['id']} jumps at {t:.2f}"
         for a, b in zip(before["marks"], picture["marks"]):
             if a["opacity"] and b["opacity"] and "points" in a:
                 assert math.dist(a["points"][0], b["points"][0]) < 25, f"{a['id']} jumps at {t:.2f}"
         before = picture
-    assert close[0] > 0 and free[0] > 0 and edge >= 24, (close, free, edge)
+    assert close[0] > 0 and free[0] > 0 and apart[0] > 0 and edge >= 24, (close, free, apart, edge)
     assert frame(0, film) == frame(length, film), "the loop does not close"
     last, first = frame(length - 1e-4, film), frame(0, film)
     for kind in ("rects", "texts", "marks"):
@@ -384,6 +398,7 @@ def check_version(film):
             assert not a["opacity"] or all(abs(a[k] - b[k]) < 1e-3 for k in ("x", "y", "w", "h") if k in a), f"{a} moves at the loop point"
     print(f"{name}: {length:g} s; panes at least {close[0]:.1f} units apart ({close[1]:.2f} s, {close[2]}), {edge:.0f} to the card's edge; "
           f"pieces at least {free[0]:.0f} from words ({free[1]:.2f} s, {free[2]})")
+    print(f"   pieces and signs at least {apart[0]:.1f} units apart ({apart[1]:.2f} s, {apart[2]}); all four ticks home for {together:.2f} s")
 
 
 def check():

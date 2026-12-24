@@ -25,6 +25,9 @@ How to work:
    Check: <command>  (and Freeze: <files> to protect the tests): Mosaic runs it and sends
    failures back by itself. Optional:  After: <other mission file> . Then:
    mosaic task send "lead 1" .tasks/team1/mission.md
+   Budget: 200k  limits the new tokens of the lead's own pane for this mission, not of its executors
+   (told at 80 %, no retry once used up). mosaic task costs  shows which tool/model passed its tasks with
+   how many tokens: look there before you choose who does what. Never promise a money figure.
 4. mosaic task wait returns the leads' reports with the check results. Don't poll. If it
    says a lead is quiet without a report, look with mosaic read. If a mission fails its
    check or stalls 2-3 times, stop retrying and escalate to me.

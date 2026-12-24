@@ -32,6 +32,10 @@ How to work:
    the tests with  Freeze: <files> . The user approves each check command once.
    Other optional lines:  Files: <what it may change>  (Mosaic refuses two tasks with the same
    file) and  After: <other-task.md>  (starts when that one is done and gets its report).
+   Budget: 200k  in the task file limits its new tokens over all attempts (told at 80 %, no retry
+   once used up): write it when a task could run away or the plan is short.
+   mosaic task costs  shows which tool/model passed its tasks with how many tokens: look there before
+   you choose who does what. They are tokens: never promise a money figure.
 3. Hand out with mosaic task send, all tasks at once. It tells the executor to read the
    file and where to report; don't repeat that yourself.
 4. mosaic task wait returns every report with its check result. Don't poll and don't read
