@@ -36,8 +36,8 @@ PROGRAM = os.path.abspath(os.environ.get("MOSAIC_PROGRAM") or Path(__file__).res
 sys.dont_write_bytecode = True
 for _module in list(sys.modules.values()):
     if os.path.dirname(os.path.abspath(getattr(_module, "__file__", None) or "/")) == os.path.dirname(os.path.abspath(__file__)):
-        with contextlib.suppress(OSError, TypeError):
-            os.remove(_module.__cached__)
+        with contextlib.suppress(OSError, TypeError, AttributeError):       # Python 3.15 has no __cached__
+            os.remove(getattr(_module, "__cached__", None) or importlib.util.cache_from_source(_module.__file__))
 with contextlib.suppress(OSError):
     os.rmdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), "__pycache__"))       # only when it is empty now
 
