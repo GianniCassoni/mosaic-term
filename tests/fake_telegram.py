@@ -27,6 +27,14 @@ class Refused(Exception):
         self.code, self.parameters = code, parameters
 
 
+class Files(dict):
+    """field -> bytes; names: field -> the file name that came with it."""
+
+    def __init__(self):
+        super().__init__()
+        self.names = {}
+
+
 def utf16(text):
     return len(text.encode("utf-16-le")) // 2
 
@@ -41,6 +49,7 @@ class FakeTelegram:
         self.waiting, self.troubles = [], []    # updates; (method or None, kind, value)
         self.numbers, self.update_ids = itertools.count(100), itertools.count(700_001)
         self.poller, self.webhook, self.kept = 0, "", None
+        self.files, self.downloads = {}, []     # file id -> {"path", "data", "size", "more"}; the paths that were fetched
         self.closed = False
         fake = self
 
@@ -86,6 +95,8 @@ class FakeTelegram:
         body = request.rfile.read(length)
         path = urllib.parse.unquote(urllib.parse.urlsplit(request.path).path)
         with self.lock:
+            if path.startswith(f"/file/bot{self.token}/") and request.command == "GET":
+                return self.download(request, path.split("/", 3)[3])
             if not path.startswith(f"/bot{self.token}/"):
                 self.paths.append(request.path)
                 return self.reply(request, 401 if path.startswith("/bot") else 404, {"ok": False, "error_code": 401, "description": "Unauthorized"})
@@ -107,6 +118,37 @@ class FakeTelegram:
         except Refused as e:
             code, answer = e.code, {"ok": False, "error_code": e.code, "description": str(e), **({"parameters": e.parameters} if e.parameters else {})}
         return self.reply(request, code, answer)
+
+    def download(self, request, path):
+        """The address of a file: no JSON, the bytes themselves."""
+        self.downloads.append(path)
+        self.lock.notify_all()
+        trouble = next((t for t in self.troubles if t[0] == "file"), None)
+        if trouble:
+            self.troubles.remove(trouble)
+        self.lock.release()                     # other requests go on meanwhile
+        try:
+            if trouble and self.go_wrong(request, *trouble[1:]):
+                return
+            file = next((f for f in self.files.values() if f["path"] == path), None)
+            if not file:
+                self.reply(request, 404, {"ok": False, "error_code": 404, "description": "Not Found"})
+                return
+            request.send_response(200)
+            request.send_header("Content-Type", "application/octet-stream")
+            if file["more"]:                    # it goes on and on, and the header doesn't say so
+                request.send_header("Connection", "close")
+                request.close_connection = True
+            else:
+                request.send_header("Content-Length", str(len(file["data"])))
+            request.end_headers()
+            request.wfile.write(file["data"])
+            for _ in range(file["more"] // 65536):
+                request.wfile.write(b"x" * 65536)
+        except OSError:                         # the program has heard enough
+            pass
+        finally:
+            self.lock.acquire()
 
     def go_wrong(self, request, kind, value):
         """True when that was the whole answer."""
@@ -156,16 +198,17 @@ class FakeTelegram:
     def read(request, body):
         kind = request.headers.get("Content-Type") or ""
         if kind.startswith("application/json"):
-            return json.loads(body or b"{}"), {}
+            return json.loads(body or b"{}"), Files()
         if not kind.startswith("multipart/form-data"):
-            return dict(urllib.parse.parse_qsl(body.decode())), {}
+            return dict(urllib.parse.parse_qsl(body.decode())), Files()
         whole = email.parser.BytesParser(policy=email.policy.HTTP).parsebytes(b"Content-Type: " + kind.encode() + b"\r\n\r\n" + body)
-        parameters, files = {}, {}
+        parameters, files = {}, Files()
         for part in whole.iter_parts():
             name = part.get_param("name", header="content-disposition")
             data = part.get_payload(decode=True)
             if part.get_filename() is not None:
                 files[name] = data
+                files.names[name] = part.get_filename()
             else:
                 try:
                     parameters[name] = json.loads(data)
@@ -258,6 +301,25 @@ class FakeTelegram:
         message["photo"] = [{"file_id": f"p{message['message_id']}", "file_unique_id": "u", "width": 90, "height": 60}]
         return self.put(message)
 
+    def do_sendDocument(self, p, files):
+        message = self.message(p)
+        data = files.get("document") or next(iter(files.values()), None)
+        if not data:
+            raise Refused(400, "Bad Request: file must be non-empty")
+        if len(data) > 50 * 1024 * 1024:
+            raise Refused(413, "Request Entity Too Large")
+        message["bytes"] = data                 # only for the tests
+        message["document"] = {"file_id": f"d{message['message_id']}", "file_unique_id": "u", "file_name": files.names.get("document"), "file_size": len(data)}
+        return self.put(message)
+
+    def do_getFile(self, p, _files):
+        file = self.files.get(p["file_id"])
+        if not file:
+            raise Refused(400, "Bad Request: invalid file_id")
+        if len(file["data"]) > 20 * 1024 * 1024:
+            raise Refused(400, "Bad Request: file is too big")
+        return {"file_id": p["file_id"], "file_unique_id": "u", "file_path": file["path"], **({} if file["size"] is None else {"file_size": file["size"]})}
+
     @staticmethod
     def file(name, files):
         data = files.get(str(name)[len("attach://"):] if str(name).startswith("attach://") else "photo")
@@ -342,13 +404,29 @@ class FakeTelegram:
         """The user (or somebody) writes to the bot. Gives back the message; more: other fields, or None for one that is to be missing."""
         message = {"message_id": next(self.numbers), "from": sender, "date": int(time.time()), "text": text,
                    "chat": {"id": sender["id"], "type": "private", "first_name": sender["first_name"]}}
-        if text.startswith("/"):
+        if text is None:
+            del message["text"]
+        elif text.startswith("/"):
             message["entities"] = [{"type": "bot_command", "offset": 0, "length": len(text.split()[0])}]
         if reply_to:
             message["reply_to_message"] = copy.deepcopy(self.chat[reply_to] if isinstance(reply_to, int) else reply_to)
         message = {k: v for k, v in {**message, **more}.items() if v is not None}
         self.push(**{kind: message})
         return message
+
+    def send_file(self, data=b"some bytes", name="notes.txt", kind="document", caption=None, size="true", path=None, more=0, **options):
+        """The user sends a document or a photo. size: what the message says about it (None: nothing); more: so many bytes come behind the data."""
+        number = f"file-{next(self.numbers)}"
+        size = len(data) if size == "true" else size
+        self.files[number] = {"data": data, "size": size, "more": more, "path": path or f"{kind}s/{number}.bin"}
+        about = {"file_id": number, "file_unique_id": "u" + number, **({} if size is None else {"file_size": size})}
+        if kind == "photo":                     # several sizes of the same picture, the largest last
+            small = dict(about, file_id=number + "-small", width=90, height=60, file_size=5)
+            self.files[number + "-small"] = {"data": b"small", "size": 5, "more": 0, "path": f"photos/{number}-small.jpg"}
+            options["photo"] = [small, dict(about, width=1280, height=853)]
+        else:
+            options[kind] = dict(about, **({"file_name": name, "mime_type": "application/octet-stream"} if name is not None else {}))
+        return self.say(None, caption=caption, **options)
 
     def buttons(self, message):
         """[(label, data)] of a message as the phone shows it."""

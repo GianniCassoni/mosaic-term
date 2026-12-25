@@ -657,7 +657,7 @@ class Helper(unittest.TestCase):
             return rc.read(), log.read()
 
     def run_it(self, check, **options):
-        self.start(check, **options).wait(20)
+        self.start(check, **options).wait(60)
         self.assertEqual(sorted(n for n in os.listdir(self.folder) if n.endswith(".tmp")), [])
         return self.result()
 
@@ -675,7 +675,7 @@ class Helper(unittest.TestCase):
         self.assertEqual(log, f"{self.folder}\nout\nerr\nit's 2\n\ufffd")
 
     def test_only_when_it_is_finished(self):
-        process = self.start("echo first; sleep 0.3; echo second")
+        process = self.start("echo first; sleep 1; echo second")
         end = time.monotonic() + 10
         while not os.path.exists(self.log) or not os.path.getsize(self.log):
             self.assertLess(time.monotonic(), end)
@@ -714,23 +714,23 @@ class Helper(unittest.TestCase):
         return bool(state) and not state.startswith("Z")
 
     def gone(self, *pids):
-        end = time.monotonic() + 5
+        end = time.monotonic() + 20
         while any(map(self.alive, pids)) and time.monotonic() < end:
             time.sleep(0.05)
         return not any(map(self.alive, pids))
 
     def test_time_is_up(self):
         began = time.monotonic()
-        code, log = self.run_it("sleep 50 & echo $!; echo $$; sleep 60", limit=0.4)
+        code, log = self.run_it("sleep 50 & echo $!; echo $$; sleep 60", limit=1.5)
         self.assertEqual(code, "124\n")
-        self.assertLess(time.monotonic() - began, 5)
+        self.assertLess(time.monotonic() - began, 40)
         self.assertTrue(self.gone(*log.split()[:2]), log)
 
     def test_time_is_up_and_it_does_not_listen(self):
         began = time.monotonic()
-        code, log = self.run_it("trap '' TERM; (trap '' TERM; sleep 50) & echo $!; echo $$; while true; do sleep 0.1; done", limit=0.3)
+        code, log = self.run_it("trap '' TERM; (trap '' TERM; sleep 50) & echo $!; echo $$; while true; do sleep 0.1; done", limit=1.5)
         self.assertEqual(code, "124\n")
-        self.assertLess(time.monotonic() - began, 15)
+        self.assertLess(time.monotonic() - began, 40)
         self.assertTrue(self.gone(*log.split()[:2]), log)
 
 

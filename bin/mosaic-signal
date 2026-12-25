@@ -1,24 +1,39 @@
 #!/usr/bin/env python3
-"""Tells Mosaic what the agent in this pane is doing. Called by Claude Code hooks (JSON on stdin)
-and by Codex' notify (JSON as last argument). Prints nothing and never fails the agent."""
-import json, os, socket, sys
+"""Tells Mosaic what the agent in this pane is doing. Called by Claude Code hooks (JSON on stdin; the word "hooks2" says
+that all hooks of today are registered) and by Codex' notify (the word "codex", JSON as last argument).
+It only reports: it prints nothing, always ends with 0 and within about 2 seconds. Words from a PermissionRequest hook could
+approve something, and an error or a delay would disturb the agent."""
+import json, os, signal, socket, sys
 
-try:
+
+def report():
     sock, pane = os.environ["MOSAIC_SOCKET"], int(os.environ["MOSAIC_PANE"])
-    if len(sys.argv) > 1:                       # codex: only "turn complete" exists
+    word = sys.argv[1] if len(sys.argv) > 1 else ""
+    if word == "codex":                         # only "turn complete" exists
         d = json.loads(sys.argv[-1])
         event, session = "stop" if d.get("type") == "agent-turn-complete" else "", d.get("thread-id")
     else:
-        d = json.load(sys.stdin)
+        d = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace"))      # all of it: a closed pipe would be an error for Claude
         session, name = d.get("session_id"), d.get("hook_event_name")
-        event = {"UserPromptSubmit": "prompt", "Notification": "approval",
+        event = {"UserPromptSubmit": "prompt", "Notification": "approval", "PermissionRequest": "approval",
                  "Stop": "prompt" if d.get("background_tasks") else "stop",
+                 "StopFailure": "halt", "Interrupt": "halt",        # an error of the service; you or somebody else stopped it
                  "SessionStart": "" if d.get("source") == "compact" else "start"}.get(name, "")
-    if event:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
-            c.settimeout(2)
-            c.connect(sock)
-            c.sendall((json.dumps({"cmd": "signal", "from": pane, "event": event, "session": session}) + "\n").encode())
-            c.recv(100)
-except Exception:
+    if not event:
+        return
+    message = {"cmd": "signal", "from": pane, "event": event, "session": session}
+    if word in ("codex", "hooks2"):             # an agent from before an update calls this same file, but without the word
+        message["hooks"] = 2
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+        c.connect(sock)
+        c.sendall((json.dumps(message) + "\n").encode())
+        c.recv(100)
+
+
+try:
+    signal.signal(signal.SIGALRM, lambda *_: os._exit(0))       # whatever hangs: the input, the socket, Mosaic
+    signal.setitimer(signal.ITIMER_REAL, 2)
+    report()
+except BaseException:                           # also Ctrl+C and too little memory
     pass
+os._exit(0)                                     # no last words, not even from Python itself

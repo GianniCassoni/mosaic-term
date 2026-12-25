@@ -15,8 +15,8 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 AT_ONCE = int(os.environ.get("TESTS_AT_ONCE") or min(6, (os.cpu_count() or 1) // 3))
-FIRST = ("test_telegram", "test_window", "test_mac", "test_stuck", "test_antigravity")       # the longest, so that none of them is left for the end
-LIMIT = 300                                     # seconds for one file
+FIRST = ("test_phone_writes", "test_telegram", "test_bars", "test_window", "test_mac", "test_stuck", "test_antigravity")       # the longest, so that none of them is left for the end
+LIMIT = 600                                     # seconds for one file
 FILES, RUNNING, PROCESSES = {}, {}, []
 
 

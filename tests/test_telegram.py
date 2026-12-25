@@ -8,6 +8,7 @@ import copy
 import functools
 import glob
 import io
+import itertools
 import json
 import os
 import re
@@ -27,7 +28,7 @@ from unittest import mock
 
 from fake_telegram import BOT, OTHER_TOKEN, STRANGER, TOKEN, USER, FakeTelegram
 from helpers import PRETEND, PROGRAM, TEMP, QuestionCase, Widget, mosaic
-from test_window import display, script
+from test_window import display, surroundings
 
 import cairo  # noqa: E402      (after helpers, which skips these tests when GTK is missing)
 import side_by_side
@@ -609,6 +610,67 @@ class SetupWords(unittest.TestCase):
 
 @scenes
 @spread
+class OddServer(unittest.TestCase):
+    """Answers and updates that a proper server never gives. None of them may end the connection."""
+
+    @each(list=b"[]", dict=b"{}", float=b"1.5", true=b"true", text=b'"7"', none=b"null")
+    def case_number(self, side, value):
+        """The number of a message that was just sent."""
+        side.connected()
+        side.fake.trouble("nonsense", b'{"ok": true, "result": {"message_id": ' + value + b', "text": "x"}}', "sendMessage")
+        side.link.event("ex 1: passed")
+        side.fake.until(lambda: not side.fake.troubles, 8)
+        side.alive()
+        self.assertEqual(side.link.state, "on")
+
+    def scene_deep_brackets_under_a_check(self, side):
+        side.connected()
+        message = side.check()
+        data = side.fake.buttons(message)[0][1]
+        deep = "[" * 950 + "]" * 950
+        update = {"update_id": 900_000, "callback_query": {"id": "x", "from": USER, "data": data, "message": dict(message, entities="DEEP")}}
+        side.fake.trouble("nonsense", json.dumps({"ok": True, "result": [update]}).replace('"DEEP"', deep).encode(), "getUpdates")
+        side.fake.say("nothing")
+        side.fake.until(lambda: not side.fake.troubles, 8)
+        side.fake.waiting.clear()
+        side.fake.update_ids = itertools.count(900_001)
+        side.alive()
+        self.assertEqual((side.link.state, side.decisions()), ("on", []))
+
+    def scene_a_huge_one_before_the_start(self, side):
+        """The newest update alone is over the limit: it must not stand in the way for ever."""
+        side.fake.say("x" * 1_200_000, sender=STRANGER)
+        side.store()
+        side.link.look()
+        side.link.connect()
+        side.state("on", seconds=12)
+        side.listens()
+        side.alive()
+
+    @each(missing=None, negative=-5, text="now", old=1_000_000, true=True)
+    def case_date(self, side, value):
+        """A command without a proper time could be an old one."""
+        side.connected()
+        side.fake.say("/status", date=value)
+        side.fake.say("/watch", date=value)
+        side.alive()
+        self.assertEqual([k for k, _ in side.told if k in ("status", "watch")], ["status"])
+
+    @each(empty={}, no_rows={"inline_keyboard": None}, text={"inline_keyboard": "x"}, rows={"inline_keyboard": [None]}, number=7)
+    def case_buttons_of_a_check(self, side, value):
+        """Not as we sent it: nothing of this check counts any more, and it is said."""
+        side.connected()
+        message = side.check()
+        allow, = [d for label, d in side.fake.buttons(message) if "allow" in label.lower()]
+        side.fake.press(dict(message, reply_markup=value), data=allow)
+        side.fake.press(message, data=allow)
+        side.alive()
+        self.assertEqual(side.decisions(), [])
+        self.assertIn("/revoke", side.link.warning)
+
+
+@scenes
+@spread
 class Files(unittest.TestCase):
     def scene_nothing_without_setup(self, side):
         threads = threading.active_count()
@@ -700,6 +762,50 @@ class Files(unittest.TestCase):
         self.assertEqual(other.state, "window")                     # it takes over only after a click
         other.connect()
         side.state("on", link=other)
+
+    def scene_disconnect_with_a_link_as_lock(self, side):
+        """Somebody put a link in the place of the lock: forgetting the token must work all the same, and where it leads nothing changes."""
+        victim = os.path.join(side.folder, "victim")
+        with open(victim, "w") as f:
+            f.write("mine")
+        os.symlink(victim, os.path.join(side.folder, "telegram.lock"))
+        side.store()
+        side.link.look()
+        side.link.disconnect()
+        self.assertEqual((side.link.state, os.path.exists(side.file)), ("off", False))
+        with open(victim) as f:
+            self.assertEqual(f.read(), "mine")
+
+    def disconnect_with_a_lock_folder(self, side, *inside):
+        lock = os.path.join(side.folder, "telegram.lock")
+        os.mkdir(lock)
+        for name in inside:
+            with open(os.path.join(lock, name), "w") as f:
+                f.write("mine")
+        side.store()
+        side.link.look()
+        side.link.disconnect()
+        self.assertFalse(os.path.exists(side.file), "the token is still there")
+        self.assertNotEqual(side.link.state, "window")
+        if inside:
+            self.assertEqual(os.listdir(lock), list(inside))
+        if os.path.isdir(lock):
+            self.assertIn("telegram.lock", side.link.words + side.link.warning)
+
+    def scene_disconnect_with_a_folder_as_lock(self, side):
+        """That is no other window: the token must go all the same."""
+        self.disconnect_with_a_lock_folder(side)
+
+    def scene_disconnect_with_a_full_folder_as_lock(self, side):
+        self.disconnect_with_a_lock_folder(side, "notes.txt")
+
+    def scene_disconnect_with_a_folder(self, side):
+        """telegram.json is a folder: no crash, and words that say what is wrong."""
+        os.mkdir(side.file)
+        side.link.look()
+        side.link.disconnect()
+        self.assertNotEqual(side.link.state, "on")
+        self.assertTrue(not os.path.exists(side.file) or side.link.state == "file" and len(side.link.words) > 15, side.link.state)
 
     def scene_disconnect(self, side):
         side.connected()
@@ -1077,6 +1183,11 @@ class OneByOne(unittest.TestCase):
         for e in seen:
             self.assertNotIn(TOKEN.split(":")[1], str(e) + repr(e.args))
 
+    def test_scrub_half_a_token(self):
+        half = TOKEN.split(":")[1]
+        for text in (half, f"see {half}.", f"x{half}x", f"/bot{half}/getMe"):
+            self.assertNotIn(half, mosaic.TelegramLink.scrub(text, TOKEN), text)
+
     def test_scrub(self):
         scrub = mosaic.TelegramLink.scrub
         for token in (TOKEN, OTHER_TOKEN):      # also one that isn't ours
@@ -1210,7 +1321,7 @@ class Recorder:
     on, state, warning, name = True, "on", "", "Example Person"
 
     def __init__(self):
-        self.got = []
+        self.got, self.run = [], types.SimpleNamespace(write=False)
 
     def __getattr__(self, name):
         if name.startswith("_"):
@@ -1333,7 +1444,7 @@ class Phones(QuestionCase):
         (watch, name), = self.link.all("watch_list")[-1][0]
         self.assertEqual((watch, name), (self.one.watch, "ex 1"))
         self.phone.says("picture", {"watch": watch, "again": None})
-        self.assertEqual(self.link.all("picture"), [[watch, "ex 1", "drawing of ex 1", None]])
+        self.assertEqual([sent[:4] for sent in self.link.all("picture")], [[watch, "ex 1", "drawing of ex 1", None]])
         for wrong in (None, "", "x", self.two.callsign, 0):
             self.phone.says("picture", {"watch": wrong, "again": None})
         self.assertEqual(len(self.link.all("picture")), 1)
@@ -1399,6 +1510,72 @@ class Phones(QuestionCase):
         self.after(0)
         self.assertEqual(self.after(200), [])
 
+    def test_a_task_of_another_pane(self):
+        """The file of a task says which pane it is, and any agent can write it. Only a pane that has the task is meant by a reply."""
+        self.one.tasks, self.two.tasks = {"mine": 1.0}, {}
+        for number, who, key, meant in ((1, "ex 1", "mine", self.one.key), (2, "LEAD 7", "other", None), (2, "ex 2", "other", None), (1, "LEAD 7", "mine", None),
+                                        (9, "ex 9", "mine", None)):
+            task = types.SimpleNamespace(key=key, path="/x/a.md", d={"state": "working", "pane": number, "who": who})
+            self.phone.known = None
+            self.phone.tasks_seen([task])
+            task.d["state"] = "passed"
+            del self.link.got[:]
+            self.phone.tasks_seen([task])
+            (words, *more), = self.link.all("event")
+            self.assertIn("passed", words)
+            with self.subTest(who=who, pane=number, task=key):
+                self.assertEqual(more[2] if len(more) > 2 else None, meant)
+
+    def test_equal_names(self):
+        """Two panes with the same name: the number tells them apart."""
+        self.one.callsign = self.two.callsign = "claude"
+        names = [self.phone.name(p) for p in (self.one, self.two)]
+        self.assertEqual(len(set(names)), 2, names)
+        self.assertIn("2", names[1])
+        self.two.callsign = "other"
+        self.assertEqual([self.phone.name(p) for p in (self.one, self.two)], ["claude", "other"])
+
+    def test_an_answer_for_somebody_who_has_gone(self):
+        """Another agent runs in the pane that asked, or none: nobody gets it, and the phone hears so."""
+        for gone in (lambda: self.two.start("claude"), self.two.exit):
+            self.two.start("claude")
+            self.ask.questions["7"] = {"pane": self.two, "to": self.one, "text": "May I?", "answer": None, "polled": self.clock.now - 60, "read": False,
+                                       "agent": self.two.agent_now()}
+            gone()
+            del self.link.got[:]
+            self.two.queue.clear()
+            self.phone.says("reply", {"number": "7", "text": "yes"})
+            self.assertEqual(self.two.queue, [])
+            self.assertIn("Nobody waits for this answer any more", str(self.link.got))
+
+    def test_the_chosen_pane_is_closed(self):
+        """What you write next goes to nobody, until you choose again or 30 minutes have passed."""
+        self.link.run.write, delivered = True, []
+        with mock.patch.object(self.phone, "deliver", lambda entry, *_: delivered.append(entry["name"])), \
+                mock.patch.object(self.phone, "top", lambda: self.two):
+            self.phone.says("choose", {"key": self.one.key})
+            write = lambda text: self.phone.says("text", {"text": text, "about": None})
+            write("first")
+            self.assertEqual(delivered, ["ex 1"])
+            self.ask.close(self.one)
+            for text in ("second", "third"):
+                del self.link.got[:]
+                write(text)
+                self.assertEqual(delivered, ["ex 1"], "it went to another pane")
+                self.assertRegex(str(self.link.got), r"(?s)ex 1.*closed.*/to")
+            self.clock.now += 1801
+            write("later")
+            self.assertEqual(delivered, ["ex 1", "ex 2"])
+
+    def test_a_lead_asks_an_executor(self):
+        """That is no question for the user, whoever else is there."""
+        self.one.role = "lead"
+        self.question("exec")
+        self.ask.open().role = "hyper"
+        self.ask.panes[-1].watch, self.ask.panes[-1].watch_btn = None, Widget()
+        self.after(0)
+        self.assertEqual(self.after(200), [])
+
     # ---------------------------------------------------- what happens
     def test_tasks(self):
         """The first look tells nothing; afterwards one line for each that ends."""
@@ -1419,7 +1596,7 @@ class Phones(QuestionCase):
         """That a pane waits is told, also with AUTO-ALLOW ON; not for what."""
         self.ask.strict_checks = False
         self.ask.on_signal(self.one, "approval", None)
-        (text, _watch, file), = self.link.all("event")
+        (text, _watch, file, *_), = self.link.all("event")
         self.assertIn("approval", text)
         self.assertIn("computer", text)
         self.assertIsNone(file)
@@ -1488,47 +1665,19 @@ class NoWayIn(QuestionCase):
 
 # Runs in a process of its own, with the program's real window: step by step, while GTK works.
 REAL = r'''
-import functools, glob, importlib.machinery, importlib.util, io, json, os, sys, time, traceback, unittest.mock
-sys.dont_write_bytecode = True
-PROGRAM, TESTS, FOLDER = sys.argv[1:4]
-sys.path.insert(0, TESTS)
-import cairo, gi
-for name, version in (("Gtk", "3.0"), ("Gdk", "3.0"), ("Vte", "2.91"), ("GdkPixbuf", "2.0")):
-    gi.require_version(name, version)
-from gi.repository import Gdk, GLib, Gtk
+import glob, io, json, os, sys, time, unittest.mock
+sys.path.insert(0, sys.argv[2])
+import cairo
+from in_window import FOLDER, Gdk, Gtk, click, every, finish, mosaic, play, press, window, words
 from fake_telegram import BOT, STRANGER, TOKEN, USER, FakeTelegram
-loader = importlib.machinery.SourceFileLoader("mosaic_term", PROGRAM)
-mosaic = importlib.util.module_from_spec(importlib.util.spec_from_loader("mosaic_term", loader))
-loader.exec_module(mosaic)
 fake = FakeTelegram()
-mosaic.TelegramLink = functools.partial(mosaic.TelegramLink, address=(fake.host, fake.port))
+class Link(mosaic.TelegramLink):
+    def __init__(self, *args, **options):
+        super().__init__(*args, address=(fake.host, fake.port), **options)
+
+mosaic.TelegramLink = Link
 opened = []
 mosaic.open_outside = opened.append
-
-def words(widget):
-    found = [widget.get_text()] if isinstance(widget, Gtk.Label) else []
-    for child in widget.get_children() if isinstance(widget, Gtk.Container) else []:
-        found += words(child)
-    return found
-
-def every(widget, kind):
-    found = [widget] if isinstance(widget, kind) else []
-    for child in widget.get_children() if isinstance(widget, Gtk.Container) else []:
-        found += every(child, kind)
-    return found
-
-def click(window, label="", button=None, sent=False):
-    """Press and let go with the mouse, as GTK gets it; sent: by another program."""
-    if not button:
-        button, = [b for b in every(window, Gtk.Button) if label == " ".join(words(b)) and b.get_visible()]
-    for kind in (Gdk.EventType.ENTER_NOTIFY, Gdk.EventType.BUTTON_PRESS, Gdk.EventType.BUTTON_RELEASE):
-        event = Gdk.Event.new(kind)
-        part = event.crossing if kind == Gdk.EventType.ENTER_NOTIFY else event.button
-        part.window, part.send_event, part.time = button.get_event_window(), sent, Gdk.CURRENT_TIME
-        if part is not event.crossing:
-            part.button = 1
-        event.set_device(Gdk.Display.get_default().get_default_seat().get_pointer())
-        Gtk.main_do_event(event)
 
 def colors(data):
     """How many pixels of each colour, and the size."""
@@ -1648,6 +1797,131 @@ def steps():
     yield lambda: number not in fake.chat
     finish(app)
 
+def steps_beside_it():
+    """The Telegram window is open, in each of its steps, and Mosaic goes on as ever: real keys reach a pane."""
+    app = window()
+    one, two = app.panes
+    yield lambda: one.term.get_mapped() and one.pid and two.pid
+    yield 0.6
+    seen = [0]
+
+    def reaches():
+        seen[0] += 1
+        word = f"key{seen[0]}x"
+        pane = app.panes[seen[0] % 2]
+        pane.term.grab_focus()
+        press(pane.term, word)
+        yield lambda: word in pane.read_lines(5)
+    with unittest.mock.patch.object(mosaic, "real_click", lambda: True):
+        app.phone.open()
+        setup = app.phone.setup
+        app.phone.open()
+        assert app.phone.setup is setup and len([w for w in Gtk.Window.list_toplevels() if isinstance(w, mosaic.TelegramSetup)]) == 1, "two windows"
+        yield lambda: every(setup, Gtk.Button)[0].get_mapped()
+        link, say = app.phone.link, lambda: " ".join(words(app.phone.setup))
+        presented, real = [], setup.present
+        setup.present = lambda: (presented.append(1), real())
+
+        def ways(cancels):
+            """Shown in this step: how to close, and what that does."""
+            assert [1 for b in every(app.phone.setup, Gtk.Button) if " ".join(words(b)) == "CLOSE" and b.get_mapped()] == [1], say()
+            assert ("Closing now cancels the setup. Nothing is saved." if cancels else "Closing this window does not disconnect.") in say(), say()
+
+        yield from reaches()
+        ways(True)
+        click(setup, "I HAVE A TOKEN")
+        yield 0.1
+        yield from reaches()
+        ways(True)
+        assert not every(setup, Gtk.Entry)[0].get_text(), "the keys went into the token"
+        every(setup, Gtk.Entry)[0].set_text(TOKEN)
+        click(setup, "NEXT")
+        yield lambda: link.code and "/start " + link.code in say()
+        yield from reaches()
+        ways(True)
+        # the X, Escape and CLOSE: each cancels the setup, and the code is worth nothing afterwards
+        for close in (lambda: setup.close(), lambda: press(setup, keys=[Gdk.KEY_Escape]), lambda: click(setup, "CLOSE")):
+            code, old = link.code, setup
+            close()
+            yield lambda: app.phone.setup is None
+            yield from reaches()
+            fake.say("/start " + code)
+            yield 0.4
+            assert not link.run and not link.code and not os.path.exists(os.environ["HOME"] + "/.config/mosaic-term/telegram.json")
+            app.phone.open()
+            setup = app.phone.setup
+            assert setup is not old
+            yield lambda: every(setup, Gtk.Button)[0].get_mapped()
+            click(setup, "I HAVE A TOKEN")
+            every(setup, Gtk.Entry)[0].set_text(TOKEN)
+            yield 0.1
+            click(setup, "NEXT")
+            yield lambda: link.code and "/start " + link.code in say() and link.state == "pairing"
+        presented, real = [], setup.present
+        setup.present = lambda: (presented.append(1), real())
+        two.term.grab_focus()
+        fake.say("/start " + link.code)
+        yield lambda: "Is this you?" in say()
+        ways(True)
+        assert not presented and app.get_focus() is two.term, "a message from the phone took the keyboard"
+        yield from reaches()
+        yield 0.1
+        click(setup, "CONNECT")
+        yield lambda: link.on and "Connected as" in say()
+        yield from reaches()
+        ways(False)
+
+        # the switch: off, only by a real click, and off again after every end of the connection
+        def switch():
+            box, = every(app.phone.setup, Gtk.CheckButton)
+            assert "write to agents from the phone" in " ".join(words(box)), words(box)
+            return box
+        assert link.run.write is False and not switch().get_active()
+        assert "unlocked phone" in say(), say()
+    switch().clicked()
+    yield 0.1
+    click(setup, button=switch(), sent=True)
+    yield 0.1
+    assert link.run.write is False and not switch().get_active(), "another program switched it on"
+    click(setup, button=switch())
+    yield lambda: link.run.write is True and switch().get_active()
+    click(setup, button=switch())
+    yield lambda: link.run.write is False and not switch().get_active()
+    click(setup, button=switch())
+    yield lambda: link.run.write is True
+    click(setup, "CLOSE")
+    yield lambda: app.phone.setup is None
+    assert link.on and link.run.write is True, "closing the window has ended the connection"
+    with open(os.environ["HOME"] + "/.config/mosaic-term/telegram.json") as f:
+        assert "write" not in f.read()
+    app.autosave()
+    with unittest.mock.patch.object(mosaic, "real_click", lambda: True):
+        app.phone.open()
+    yield 0.2
+    click(app.phone.setup, "STOP HERE")
+    yield lambda: not link.on and "CONNECT AND WRITE" in say()
+    yield from reaches()
+    click(app.phone.setup, "CONNECT")
+    yield lambda: link.on
+    assert link.run.write is False
+    click(app.phone.setup, "STOP HERE")
+    yield lambda: not link.on and "CONNECT AND WRITE" in say()
+    click(app.phone.setup, "CONNECT AND WRITE")
+    yield lambda: link.on and link.run.write is True
+    finish(app)
+
+def steps_banner():
+    """After a start the banner asks too, with both buttons; saying nothing about writing means off."""
+    app = window()
+    yield lambda: app.banner.get_mapped()
+    next(b for b in every(app.banner, Gtk.Button) if " ".join(words(b)) == "CONNECT AND WRITE").clicked()
+    click(app.banner, "CONNECT AND WRITE", sent=True)
+    yield 0.5
+    assert not fake.asked and not app.phone.on, "it connected without a click"
+    click(app.banner, "CONNECT AND WRITE")
+    yield lambda: app.phone.on and app.phone.link.run.write is True
+    finish(app)
+
 def steps_again():
     """The next start, with the setup that was saved: a banner asks, and before the click nothing goes out."""
     app, = [w for w in Gtk.Window.list_toplevels() if isinstance(w, mosaic.Mosaic)]
@@ -1665,32 +1939,7 @@ def steps_again():
     yield lambda: fake.shown("Your panes")
     finish(app)
 
-def finish(app):
-    print("ALL DONE", flush=True)
-    start = time.monotonic()
-    app.destroy()
-    print("CLOSED", round(time.monotonic() - start, 2), flush=True)
-
-def go(run, state={"until": None, "end": 0}):
-    try:
-        test = state["until"]
-        if time.monotonic() > state["end"] and callable(test):
-            raise AssertionError(f"line {run.gi_frame.f_lineno}: did not come; {fake.texts()} {[a[0] for a in fake.asked]}")
-        if test is None or callable(test) and test() or not callable(test) and time.monotonic() > test:
-            state["until"], state["end"] = next(run), time.monotonic() + 8
-            if not callable(state["until"]):
-                state["until"] += time.monotonic()
-    except StopIteration:
-        return False
-    except BaseException:
-        traceback.print_exc()
-        sys.stderr.flush()
-        os._exit(3)
-    return True
-
-GLib.timeout_add(20, go, globals()[sys.argv[4]]())
-sys.argv = [PROGRAM, "2x1", FOLDER]
-mosaic.main()
+play(globals()[sys.argv[4]](), "2x1", lambda: f"{fake.texts()} {[a[0] for a in fake.asked]}")
 '''
 
 
@@ -1698,32 +1947,29 @@ mosaic.main()
 class RealWindow(unittest.TestCase):
     def scene_from_the_setup_to_a_picture(self, _side):
         """The dialog, the paper plane and the colours of a real terminal, on a display that nobody sees."""
+        self.window("steps", "steps_again")
+
+    def scene_beside_the_open_window(self, _side):
+        """Typing in a pane while the Telegram window is open; closing it; the switch for writing."""
+        self.window("steps_beside_it", "steps_banner")
+
+    def window(self, *parts):
         if PRETEND:
             self.skipTest("the pretended Mac is inside the test's own process; this one starts the program as it is")
         ends = []
         here = types.SimpleNamespace(folder=tempfile.mkdtemp(prefix="t-", dir=TEMP), addClassCleanup=lambda *end: ends.append(end))
         try:
-            self.play(here)
+            self.play(here, parts)
         finally:
             for end, *args in reversed(ends):
                 end(*args)
 
-    def play(self, here):
-        names = {n: os.path.join(here.folder, n) for n in ("home", "run", "bin", "project")}
-        for folder in (*names.values(), names["home"] + "/.config/mosaic-term"):
-            os.makedirs(folder, mode=0o700, exist_ok=True)
-        for tool in ("claude", "codex", "agy", "notify-send", "xdg-open", "code"):
-            script(f"{names['bin']}/{tool}", "#!/bin/sh\nexit 1\n")
-        with open(names["home"] + "/.bashrc", "w") as f:
-            f.write("PS1='$ '\nunset HISTFILE\n")
-        env = {"HOME": names["home"], "XDG_RUNTIME_DIR": names["run"], "XDG_CONFIG_HOME": names["home"] + "/.config",
-               "XDG_CACHE_HOME": names["home"] + "/.cache",
-               "XDG_DATA_HOME": names["home"] + "/.local/share", "PATH": f"{names['bin']}:/usr/bin:/bin", "SHELL": "/bin/bash", "TERM": "xterm-256color",
-               "LANG": "C.UTF-8", "NO_AT_BRIDGE": "1", "GSETTINGS_BACKEND": "memory", "DBUS_SESSION_BUS_ADDRESS": f"unix:path={here.folder}/no-bus"}
+    def play(self, here, parts):
+        names, env = surroundings(here.folder)
         shown = display(here, env)
         if not shown:
             self.skipTest("this needs a virtual display: a Mac has none, elsewhere Xvfb or broadwayd must be installed")
-        for steps in ("steps", "steps_again"):
+        for steps in parts:
             done = subprocess.run([sys.executable, "-c", REAL, PROGRAM, os.path.dirname(os.path.abspath(__file__)), names["project"], steps],
                                   env=dict(env, **shown), cwd=names["project"], capture_output=True, text=True, timeout=50)
             self.assertIn("ALL DONE", done.stdout, done.stderr[-3000:])

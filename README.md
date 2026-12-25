@@ -165,7 +165,7 @@ Waiting and polling (`sleep`, `tail -f`, `mosaic task wait` and the like) do not
 
 ## Follow your agents from your phone (Telegram)
 
-**New:** Mosaic can send you a message when a task passes, fails or needs you, and a picture of the panes you choose. It is off until you set it up, and you use your own bot: there is no shared bot and no Mosaic server.
+**New:** Mosaic can send you a message when a task passes, fails or needs you, and a picture of the panes you choose. If you allow it, you can also write to your agents and exchange files. It is off until you set it up, and you use your own bot: there is no shared bot and no Mosaic server.
 
 <p align="center"><img src="docs/figures/telegram.svg" alt="Four steps to follow your agents from your phone: make a bot with @BotFather, paste its token into Mosaic, send Mosaic's code to your bot, then watch a pane whose paper plane is lit" width="840"></p>
 
@@ -173,10 +173,12 @@ Do step 1 in Telegram on your computer, then you can copy the token. After step 
 
 - `/status` lists all panes, `/watch` sends a picture of a pane whose paper plane is lit.
 - A check that waits for you can be answered with **Allow once** or **Refuse**, and a question from the top agent by replying to it.
-- You can't type into an agent or approve its own permission prompts from the phone.
-- After every start of Mosaic, one click connects it again.
+- **Write to your agents:** click **CONNECT AND WRITE**. Your text goes to the top agent; `/to` chooses another one. It is typed only when the agent waits at an empty input line. Claude Code and Codex only.
+- **Files:** send a photo or a file (up to 20 MB) to an agent; an agent can offer you a file (up to 50 MB), which is sent only when you tap it.
+- You can't approve an agent's own permission prompts from the phone.
+- After every start of Mosaic, one click connects it again. Writing is off until you choose it.
 
-**Before you use it:** bot chats are not end-to-end encrypted, and programs running under your account, including your agents, can read the saved token. So far it has been tested only against a simulated Telegram server. All details: [docs/telegram.md](docs/telegram.md).
+**Before you use it:** bot chats are not end-to-end encrypted. Programs running under your account, including your agents, can read the saved token. With writing on, whoever holds your unlocked phone or the token may be able to give your agents work. So far it has been tested only against a simulated Telegram server. All details: [docs/telegram.md](docs/telegram.md).
 
 ## Layouts
 
@@ -230,7 +232,7 @@ User configuration lives in `~/.config/mosaic-term/`: role prompts (`hyper.md`, 
 ## Safety
 
 - **Explicit check approval**: strict mode (`AUTO-ALLOW OFF`) is enabled by default. Every new `Check:` prompts for **Refuse**, **Allow once**, or **Always allow**; **Always allow** saves the exact `(project, command)` pair in `~/.config/mosaic-term/allowed-checks.json` so that exact command runs without asking again in that project, while other commands still ask and refusing a check in the current session overrides a saved rule. With `AUTO-ALLOW ON`, every check command runs without a prompt (except those refused in the current session). It also turns off desktop notifications.
-- **No agent self-approval**: `mosaic send` refuses to type into a Claude Code pane waiting for user approval. Codex and Antigravity do not report that state, so for them this rests on the role prompts, which tell agents never to approve prompts.
+- **No agent self-approval**: `mosaic send` refuses to type into a Claude Code pane waiting for user approval. Codex and Antigravity do not report that state. Before Mosaic types into Claude Code, Codex or Antigravity, it therefore also looks at the screen and waits while a numbered choice is open there. For Antigravity this is known only from its documentation: file approvals and the plan list are recognised, other prompts perhaps not. The role prompts also tell agents never to approve prompts. Messages from your phone are stricter: they are never typed into Antigravity, and into Codex only after it has reported the end of its turn and shows an empty input line.
 - **No permission bypasses**: Mosaic never launches agents with broad bypass flags such as `--dangerously-skip-permissions`. Claude panes receive narrowed `--allowedTools` lists per role, and `agy` always starts with `--mode auto`, which approves edits and commands it considers safe (use a custom layout `command:` for stricter prompts). Role prompts also forbid touching secrets or running destructive operations without explicit user confirmation.
 - **Task guardrails**: `Files:` blocks overlapping concurrent tasks on the same paths, `Freeze:` checks file hashes so protected files cannot be altered to pass a check, and `OWN COPY` isolates worker edits in detached git worktrees until accepted.
 - **Not a sandbox**: all panes run as your user and share one local control socket. Roles organize cooperating agents; they do not contain a malicious one.

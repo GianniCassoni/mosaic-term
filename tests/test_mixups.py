@@ -153,8 +153,10 @@ class Waiting(PaneCase):
         talk = self.one.start("claude")
         self.send(1, "a", "Check: sleep 0.3; exit $(cat good)\n")
         self.finish(self.one, "a", 1000, good=False)
+        self.clock.patient = False
         self.wait(timeout=0)
         self.assertEqual(self.state("a")["state"], "checking")
+        self.clock.patient = True
         self.one.exit()
         self.wait(timeout=120)                                  # what it says is not our concern here
         self.later(30)

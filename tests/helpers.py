@@ -90,6 +90,7 @@ class Clock:
 
     def __init__(self):
         self.now = time.time()
+        self.patient = True                     # False: a check may still run after a sleep
 
     def time(self):
         return self.now
@@ -98,7 +99,11 @@ class Clock:
 
     def sleep(self, seconds):
         self.now += seconds
-        time.sleep(min(seconds, 0.05) if MAC or PRETEND else 0.005)       # real checks run in real time: let them. A Mac's start more slowly
+        time.sleep(min(seconds, 0.05) if MAC or PRETEND else 0.005)
+        end = time.monotonic() + 2              # a real check runs in real time, however busy the computer is: wait until it has ended
+        with contextlib.suppress(ChildProcessError):
+            while self.patient and not os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT) and time.monotonic() < end:
+                time.sleep(0.005)
 
     def __getattr__(self, name):
         return getattr(time, name)
@@ -227,6 +232,7 @@ class AgentPane(mosaic.Pane):
         vars(self).update(plain_values(mosaic.Pane))
         self.app, self.idx, self.name, self.callsign = window, number - 1, f"executor {number}", f"ex {number}"
         self.role, self.team, self.copy, self.view, self.window, self.queue, self.accent = "exec", 1, None, "term", None, [], "#d97757"
+        self.key, self.asked_at, self.told_at = f"key {number}", 0.0, 0.0
         self.last_output, self.pid, self.argv, self.talk, self.typed = window.clock.now, 1, None, None, []
 
     def start(self, tool, talk=None):

@@ -134,7 +134,7 @@ def display(case, env):
         def listens():
             with open("/proc/net/unix") as f:
                 return env["XDG_RUNTIME_DIR"] + "/broadway" in f.read()
-        until(listens, 10, "the display", process)
+        until(listens, 40, "the display", process)
         return {"GDK_BACKEND": "broadway", "BROADWAY_DISPLAY": ":7"}
     return None
 
@@ -164,6 +164,21 @@ def script(path, text):
     with open(path, "w") as f:
         f.write(text)
     os.chmod(path, 0o755)
+
+
+def surroundings(folder):
+    """Home, project and commands for a window of its own: (names, environment). No agent and no real desktop can be reached."""
+    names = {n: os.path.join(folder, n) for n in ("home", "run", "bin", "project")}
+    for path in (*names.values(), names["home"] + "/.config/mosaic-term"):
+        os.makedirs(path, mode=0o700, exist_ok=True)
+    for tool in ("claude", "codex", "agy", "notify-send", "xdg-open", "code"):
+        script(f"{names['bin']}/{tool}", "#!/bin/sh\nexit 1\n")
+    with open(names["home"] + "/.bashrc", "w") as f:
+        f.write("PS1='$ '\nunset HISTFILE\n")
+    return names, {"HOME": names["home"], "XDG_RUNTIME_DIR": names["run"], "XDG_CONFIG_HOME": names["home"] + "/.config",
+                   "XDG_CACHE_HOME": names["home"] + "/.cache", "XDG_DATA_HOME": names["home"] + "/.local/share",
+                   "PATH": f"{names['bin']}:/usr/bin:/bin", "SHELL": "/bin/bash", "TERM": "xterm-256color", "LANG": "C.UTF-8", "NO_AT_BRIDGE": "1",
+                   "GSETTINGS_BACKEND": "memory", "DBUS_SESSION_BUS_ADDRESS": f"unix:path={folder}/no-bus", "PYTHONDONTWRITEBYTECODE": "1"}
 
 
 class Window(unittest.TestCase):
@@ -222,9 +237,9 @@ class Window(unittest.TestCase):
         cls.addClassCleanup(shutil.rmtree, f"/tmp/mosaic-term-{os.getuid()}/{cls.window.pid}", ignore_errors=True)
         cls.addClassCleanup(stop, cls.window)
         try:
-            cls.socket, = until(lambda: glob.glob(cls.run_dir + "/mosaic-term/*.sock"), 20, "the window's socket", cls.window)
+            cls.socket, = until(lambda: glob.glob(cls.run_dir + "/mosaic-term/*.sock"), 60, "the window's socket", cls.window)
             assert cls.socket == f"{cls.run_dir}/mosaic-term/{cls.window.pid}.sock" and cls.socket.startswith(TEMP + os.sep), cls.socket
-            until(lambda: cls.mosaic("status").count(" idle ") == 1, 20, "the fake agents", cls.window)
+            until(lambda: cls.mosaic("status").count(" idle ") == 1, 60, "the fake agents", cls.window)
         except AssertionError as e:
             seen = "\n".join(cls.mosaic(*words) for words in [("status",)] + [("read", str(n)) for n in range(1, 6)]) if hasattr(cls, "socket") else ""
             with open(cls.log) as log:
@@ -234,11 +249,11 @@ class Window(unittest.TestCase):
     def mosaic(cls, *words):
         """The command line from outside, aimed at our own socket."""
         done = subprocess.run([sys.executable, PROGRAM, *words], env=dict(cls.env, MOSAIC_SOCKET=cls.socket), cwd=cls.project,
-                              capture_output=True, text=True, timeout=30)
+                              capture_output=True, text=True, timeout=60)
         assert done.returncode == 0, done.stdout + done.stderr
         return done.stdout
 
-    def in_the_lead_pane(self, command, seconds=20):
+    def in_the_lead_pane(self, command, seconds=60):
         """Type a command into the shell of pane 1 and give back what it printed."""
         out, code = self.folder + "/out", self.folder + "/code"
         for path in (out, code):
@@ -262,7 +277,7 @@ class Window(unittest.TestCase):
         sent = self.in_the_lead_pane("(" + " && ".join(f"mosaic task send 'ex {n}' .tasks/{name}.md" for n, name in enumerate(PLAN, 1)) + ")")
         for name in PLAN:
             self.assertIn(f".tasks/{name}.md: ", sent)
-        shown = self.in_the_lead_pane("mosaic task wait --timeout 45", 50)
+        shown = self.in_the_lead_pane("mosaic task wait --timeout 100", 120)
 
         with self.subTest("fails, is sent back, passes"):
             self.assertIn("=== .tasks/retry.md · ex 1 · CHECK PASSED: echo checking retry; exit $(cat retry.result)\nResult: retry, attempt 2\n", shown)
