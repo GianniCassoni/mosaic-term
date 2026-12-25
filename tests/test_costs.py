@@ -6,6 +6,9 @@ import unittest
 import uuid
 
 from helpers import HOME, ProjectCase, QuestionCase, Session, T, attempt, entry, mosaic
+import side_by_side
+
+load_tests = side_by_side.load_tests
 
 def usage(sessions, start=T, end=T + 1000):
     return mosaic.session_usage([s.id if isinstance(s, Session) else s for s in sessions], start, end)

@@ -5,6 +5,9 @@ import shutil
 from unittest import mock
 
 from helpers import QuestionCase, git, mosaic
+import side_by_side
+
+load_tests = side_by_side.load_tests
 
 TOUCH = QuestionCase.TOUCH
 

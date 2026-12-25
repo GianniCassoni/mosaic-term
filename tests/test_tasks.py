@@ -8,6 +8,9 @@ import threading
 import unittest
 
 from helpers import ProjectCase, mosaic
+import side_by_side
+
+load_tests = side_by_side.load_tests
 
 FIRST = ("Read .tasks/a.md and do it. Run mosaic memory first. When finished, write a report of at most 30 lines to .tasks/a.done.md: "
          "Result, Files changed, Checks run, Not verified, Open problems. Then stop.")

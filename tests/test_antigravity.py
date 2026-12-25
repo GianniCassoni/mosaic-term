@@ -14,6 +14,9 @@ from unittest import mock
 
 from fake_agy import NEON, AgyTalk, proto, usage
 from helpers import HOME, PROGRAM, TEMP, Clock, PaneCase, Session, mosaic
+import side_by_side
+
+load_tests = side_by_side.load_tests
 
 T = 1_750_000_000
 UNKNOWN = {"tokens": None, "models": {}}

@@ -6,6 +6,9 @@ import unittest
 from unittest import mock
 
 from helpers import HOME, ProjectCase, mosaic
+import side_by_side
+
+load_tests = side_by_side.load_tests
 
 COMMAND = "pytest -q tests/test_auth.py"
 FILE = os.path.join(HOME, ".config", "mosaic-term", "allowed-checks.json")

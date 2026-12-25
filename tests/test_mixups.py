@@ -13,6 +13,9 @@ import uuid
 from unittest import mock
 
 from helpers import HOME, AgentPane, AgyTalk, PaneCase, Session, mosaic
+import side_by_side
+
+load_tests = side_by_side.load_tests
 
 OPUS = "claude-opus-4-5"
 

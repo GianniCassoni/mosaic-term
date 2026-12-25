@@ -27,3 +27,8 @@ backups/
 sessions/
 allowed-checks.json
 claude-hooks.json
+
+# Telegram: the first file holds the bot token
+telegram.json
+telegram.lock
+.telegram-*

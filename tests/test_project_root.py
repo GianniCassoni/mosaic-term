@@ -3,6 +3,9 @@ import os
 import unittest
 
 from helpers import ProjectCase, git, mosaic
+import side_by_side
+
+load_tests = side_by_side.load_tests
 
 
 class ProjectRoot(ProjectCase):

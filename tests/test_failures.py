@@ -13,6 +13,9 @@ import time
 from unittest import mock
 
 from helpers import PROGRAM, PaneCase, ProjectCase, git, mosaic
+import side_by_side
+
+load_tests = side_by_side.load_tests
 
 ENTRY = "explicit Euler with dt=0.1 | the energy grows without limit | .tasks/oscillator.done.md"
 

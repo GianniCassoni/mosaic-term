@@ -8,6 +8,9 @@ import types
 from unittest import mock
 
 from helpers import ProjectCase, QuestionCase, attempt, mosaic
+import side_by_side
+
+load_tests = side_by_side.load_tests
 
 
 class SentAgain(QuestionCase):
@@ -153,14 +156,22 @@ class Board(ProjectCase):
         self.assertEqual((len(tasks), seen), (self.N, []))
 
     def test_500_unchanged_tasks(self):
-        """Every round costs the window's thread this much. About 7 ms are normal; reading them all again takes 40."""
+        """Every round costs the window's thread this much. About 7 ms are normal; reading them all again takes 40.
+        On a very busy computer everything takes longer: then it is compared with reading them all, measured in between."""
         self.make(500)
-        best = 9
-        for _ in range(8):
+        files = [mosaic.Task(f".tasks/t{n}.md").file("json") for n in range(500)]
+
+        def cost():
             begin = time.thread_time()                          # other programs don't count
             mosaic.project_tasks(self.root)
-            best = min(best, time.thread_time() - begin)
-        self.assertLess(best * 1000, 20)
+            return (time.thread_time() - begin) * 1000
+        best, again = 9000, 9000
+        for n in range(4):
+            for path in files:
+                os.utime(path, ns=(n + 1, n + 1))
+            again = min(again, cost())
+            best = min(best, cost(), cost())
+        self.assertLess(best, max(20, again / 4), f"reading them all: {again:.0f} ms")
 
     def test_changes_are_seen(self):
         self.make(3)

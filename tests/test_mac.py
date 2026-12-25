@@ -20,6 +20,9 @@ import fake_mac
 import test_safety
 from fake_mac import procargs
 from helpers import MAC, PRETEND, PROGRAM, TEMP, Clock, PaneCase, ProjectCase, QuestionCase, Session, Widget, Window, mosaic, program_tree
+import side_by_side
+
+load_tests = side_by_side.load_tests
 
 HIDDEN = ("API_KEY=HIDDEN-VALUE", "HOME=/Users/somebody", "PATH=/usr/bin", "x=\n", "TOKEN=HIDDEN-VALUE two")
 ODD = ("claude", "--resume", "two words", 'a "quoted" one', "it's", "line\nbreak\n", "", "--text=", "$(touch PWNED)", "\u00e4\u4e2d", "")

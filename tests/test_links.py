@@ -6,6 +6,9 @@ import time
 from unittest import mock
 
 from helpers import PaneCase, git, mosaic
+import side_by_side
+
+load_tests = side_by_side.load_tests
 
 
 class Links(PaneCase):

@@ -3,7 +3,7 @@
 
     python3 make_figures.py              everything
     python3 make_figures.py hero teams   only these (hero, teams, task, layouts,
-                                         orchestrator, super, film, orchestrator_film)
+                                         orchestrator, super, film, orchestrator_film, telegram)
 
 Python standard library only. The films (mosaic.mp4, mosaic.gif, orchestrator.mp4) also need ffmpeg and ImageMagick.
 """
@@ -18,7 +18,8 @@ sys.path.insert(0, str(HERE / "src"))
 
 # figure -> module in src/ with a function make_<figure>(folder)
 FIGURES = {"hero": "hero", "teams": "flow", "task": "flow", "layouts": "layouts",
-           "orchestrator": "orchestrator", "super": "supermosaic", "film": "film", "orchestrator_film": "film"}
+           "orchestrator": "orchestrator", "super": "supermosaic", "film": "film", "orchestrator_film": "film",
+           "telegram": "telegram"}
 
 
 def main():

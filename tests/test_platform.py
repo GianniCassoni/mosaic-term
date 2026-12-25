@@ -7,6 +7,9 @@ import unittest
 from unittest import mock
 
 from helpers import TEMP, mosaic
+import side_by_side
+
+load_tests = side_by_side.load_tests
 
 
 class LastLines(unittest.TestCase):

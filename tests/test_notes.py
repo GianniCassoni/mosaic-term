@@ -2,6 +2,9 @@
 import os
 
 from helpers import Board, PaneCase, QuestionCase, git, mosaic
+import side_by_side
+
+load_tests = side_by_side.load_tests
 
 
 class NotesCase(PaneCase):

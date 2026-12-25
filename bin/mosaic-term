@@ -52,14 +52,18 @@ Shortcuts (inside any pane):
 """
 import collections
 import contextlib
+import errno
 import fcntl
 import fnmatch
 import glob
 import hashlib
+import hmac
+import io
 import json
 import os
 import queue
 import re
+import secrets
 import shutil
 import socket
 import stat
@@ -71,6 +75,8 @@ import sys
 import textwrap
 import threading
 import math
+import unicodedata
+import urllib.parse
 from datetime import datetime
 
 import gi
@@ -343,6 +349,11 @@ Claude and Codex report this themselves when Mosaic starts them. When another wi
 desktop notification for approvals and when an orchestrator has finished.
 <b>STUCK?</b>  the agent made the same call with the same result 4 times, or two calls in turns. Only a hint: nothing is stopped; a click
 hides it. Claude and Codex only: what Antigravity calls can't be seen without reading its conversation.
+
+<b>TELEGRAM</b>  ⋮ → Telegram: follow your agents from your phone, with a bot of your own. Off until you set it up; after every start of
+Mosaic one click connects it again. You are told when a task passes, fails or is over budget and when an agent needs you. <tt>/status</tt> lists all
+panes, <tt>/watch</tt> sends a picture of a pane whose paper plane you switched on. A waiting check can be allowed once or refused there,
+and a reply to a question answers it. Nothing else from the phone reaches an agent.
 
 <b>CONTROL COMMANDS</b>
 <tt>mosaic status</tt> · <tt>mosaic whoami</tt> · <tt>mosaic send "executor 1" "…"</tt> · <tt>mosaic read 3 -n 60</tt>
@@ -4718,6 +4729,1371 @@ class TaskBoard(Gtk.ScrolledWindow):
 
 
 # ----------------------------------------------------------------- pane ----
+# ------------------------------------------------------------- Telegram ----
+# Off until you set it up (⋮ → Telegram) with a bot of your own. The link knows no GTK: one thread listens, one sends, and what comes in
+# goes to the window as finished data. What agents wrote is only sent inside a `pre`, where Telegram makes no links and no commands.
+TELEGRAM_FOLDER = os.path.expanduser("~/.config/mosaic-term")
+BOTFATHER = "https://t.me/BotFather"
+TOKEN_RE = re.compile(r"(?<![\w:-])[1-9]\d{0,17}:[\w-]{30,60}(?![\w:-])", re.A)
+CODE_MINUTES, CODE_TRIES = 10, 5
+CHECK_SECONDS = 900                 # how long a check can be decided from the phone
+PICTURE_SECONDS = 3600              # then a picture is deleted in the chat
+COMPUTER = "Decide at the computer."
+TAMPERED = "This message was changed by somebody else: decide at the computer. If that wasn't you: /revoke at @BotFather."
+TELEGRAM_WORDS = {
+    "off": "Not set up.",
+    "saved": "Not connected. Nothing is sent until you click.",
+    "file": "The saved setup is not used: other users could read or change its file. Disconnect, then set it up again.",
+    "window": "Another Mosaic window uses this bot. Click STOP HERE in that window or close it, then try again.",
+    "connecting": "Asking Telegram…",
+    "pairing": "Waiting for your message.",
+    "person": "",
+    "on": "Connected.",
+    "offline": "No internet. Check your connection. Mosaic keeps trying.",
+    "unreachable": "Telegram can't be reached. Perhaps it is blocked in your network. Mosaic keeps trying.",
+    "failed": "Telegram answers with errors. Mosaic keeps trying; if it stays like this, try again later.",
+    "token": "Telegram does not know this token. Copy it again from @BotFather, or ask there for a new one with /token.",
+    "webhook": "This bot sends its messages to a web address (a webhook), so Mosaic can't read them. Use a new bot from @BotFather.",
+    "busy": "Another program uses this bot. Stop it there. If you don't know it, write /revoke to @BotFather and set up again.",
+    "changed": "Stopped: the saved setup was changed from outside. Disconnect and set it up again.",
+}
+
+
+def clock():
+    """Two clocks: one stands still while the computer sleeps, the other can be set."""
+    return time.time(), time.monotonic()
+
+
+def since(then):
+    return max(now - before for now, before in zip(clock(), then))
+
+
+def utf16(text):
+    return len(text.encode("utf-16-le")) // 2
+
+
+def plain(text, most):
+    """One line that shows everything it holds: invisible, combining and control characters become '?'."""
+    text = "".join(c if c.isprintable() and unicodedata.category(c) not in ("Mn", "Me") and c not in "\u115f\u1160\u2800\u3164\uffa0" else "?"
+                   for c in unicodedata.normalize("NFC", " ".join(str(text).split())))
+    return text if len(text) <= most else text[:most - 1] + "…"
+
+
+def whole(message):
+    """All that decides how a message looks, without what is empty; edit_date: a check or question is never edited while it is open."""
+    def full(x):
+        if isinstance(x, dict):
+            x = {k: full(v) for k, v in x.items()}
+            return {k: v for k, v in x.items() if v not in (None, False, "", [], {})}
+        return [full(v) for v in x] if isinstance(x, list) else x
+    keys = ("text", "entities", "caption", "caption_entities", "link_preview_options", "reply_markup", "edit_date", "photo", "animation", "video",
+            "document", "audio", "voice", "sticker", "video_note", "paid_media", "show_caption_above_media", "has_media_spoiler", "effect_id")
+    return full({k: message.get(k) for k in keys})
+
+
+def compose(parts):
+    """(text, entities) of a message; a tuple in parts is shown as it is, in a `pre`."""
+    text, entities = "", []
+    for part in parts:
+        if isinstance(part, tuple):
+            entities.append({"type": "pre", "offset": utf16(text), "length": utf16(part[0])})
+            part = part[0]
+        text += part
+    return text, entities
+
+
+def unseen(command, *folders):
+    """Why a check can't be allowed from the phone, or ''. There, everything must be readable."""
+    if any(not 32 <= ord(c) < 127 for c in command + "".join(folders)):
+        return "the command or folder has unusual characters"
+    if " " * 9 in command + "".join(folders):
+        return "the command has long gaps"
+    if not command.strip() or len(command) > 1500 or sum(map(len, folders)) > 1500:
+        return "the command or folder is too long"
+    return ""
+
+
+class TelegramError(Exception):
+    """kind: a state of TELEGRAM_WORDS, or an error code. The words never hold a token."""
+
+    def __init__(self, kind, words="", wait=0):
+        super().__init__(f"{kind} {words}".strip())
+        self.kind, self.words, self.wait = kind, words, wait
+
+
+class TelegramRun:
+    """One connection, from the click to its end. Its threads can't touch the next one."""
+
+    def __init__(self, token, user=None, name="", stamp=None, lock=None):
+        self.token, self.user, self.name, self.stamp, self.lock = token, user, name, stamp, lock
+        self.stop, self.sockets = threading.Event(), set()
+        self.sender, self.photo = None, False           # the sending thread; is a picture on its way?
+        self.coded = False              # the first code comes by itself, every other one by a click
+        self.person = None              # who sent the right code, until you said yes or no
+
+
+class TelegramLink:
+    def __init__(self, folder, tell, address=None, post=None):
+        if address and address[0] != "127.0.0.1":
+            raise ValueError("only for tests, on this computer")
+        self.file, self.lock_file = os.path.join(folder, "telegram.json"), os.path.join(folder, "telegram.lock")
+        self.tell_window, self.address = tell, address
+        self.post = post or (lambda f: GLib.idle_add(lambda: (f(), False)[1]))
+        self.cv = threading.Condition()
+        self.run, self.state, self.words, self.warning = None, "off", TELEGRAM_WORDS["off"], ""
+        self.name = self.bot = self.code = ""
+        self.account = None             # the id that goes with the name
+        self.code_at, self.wrong = clock(), 0
+        self.clear()
+
+    def clear(self):
+        """Forget everything that waits, and every button."""
+        self.quick, self.edits, self.messages = collections.deque(), collections.deque(), collections.deque()
+        self.told = {}                                  # line of an event -> when it was last taken
+        self.lines, self.more = [], 0                   # [(time, text, watch, file)]; how many had no room
+        self.buttons, self.sent = {}, collections.OrderedDict()         # value -> what it means; message id -> what we sent
+        self.closed, self.pictures = collections.OrderedDict(), {}      # group -> last words; message id -> time
+        self.sends, self.asked = collections.deque(), collections.deque()
+        self.held, self.failures = 0.0, 0
+
+    @property
+    def on(self):
+        """Paired and running in this window, also while there is no internet."""
+        run = self.run
+        return bool(run and run.user and not run.stop.is_set())
+
+    def tell(self, run, kind, data=None):
+        def now():
+            if run is self.run or run is None:
+                self.tell_window(kind, data or {})
+        self.post(now)
+
+    def set_state(self, state, run=None, more=""):
+        with self.cv:
+            if run is not None and run is not self.run:
+                return
+            words = TELEGRAM_WORDS[state] + more
+            changed, self.state, self.words = (state, words) != (self.state, self.words), state, words
+        if changed:
+            self.tell(run, "state", {"state": state})
+
+    # ------------------------------------------------ the file and the lock --
+    def read_file(self):
+        """{"token", "user", "name"} and the file's stamp. Raises ValueError when it is not ours alone."""
+        fd = os.open(self.file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with open(fd, "rb") as f:
+            s = os.fstat(fd)
+            if not stat.S_ISREG(s.st_mode) or s.st_uid != os.getuid() or s.st_mode & 0o077 or s.st_nlink != 1 or s.st_size > 4096:
+                raise ValueError("rights")
+            try:
+                d = json.loads(f.read(4097))
+                good = isinstance(d, dict) and TOKEN_RE.fullmatch(str(d["token"])) and type(d["user"]) is int and 0 < d["user"] < 2 ** 52
+            except (ValueError, KeyError, RecursionError):
+                good = False
+        if not good:
+            raise ValueError("content")
+        return dict(d, name=plain(d.get("name") or d["user"], 60)), self.stamp_of(s)
+
+    @staticmethod
+    def stamp_of(s):
+        return s.st_ino, s.st_mtime_ns, s.st_ctime_ns, s.st_size, s.st_mode, s.st_uid
+
+    def write_file(self, run, user, name):
+        os.makedirs(os.path.dirname(self.file), exist_ok=True)
+        path = os.path.join(os.path.dirname(self.file), f".telegram-{secrets.token_hex(8)}")
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600), "w") as f:
+            try:
+                os.fchmod(f.fileno(), 0o600)
+                json.dump({"token": run.token, "user": user, "name": name}, f)
+                f.flush()
+                os.fsync(f.fileno())
+                os.replace(path, self.file)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    os.remove(path)
+                raise
+            run.stamp = self.stamp_of(os.fstat(f.fileno()))
+
+    def unchanged(self, run):
+        """The file is still the one we read or wrote. Else everything stops: somebody else may want to be the paired account."""
+        if not run.stamp or run.stop.is_set():
+            return not run.stop.is_set()
+        try:
+            same = self.stamp_of(os.lstat(self.file)) == run.stamp
+        except OSError:
+            same = False
+        if not same:
+            self.end(run, "changed")
+        return same
+
+    def take_lock(self):
+        """The open lock file, or None while another window has it. The system frees it when the program ends."""
+        fd = None
+        try:
+            os.makedirs(os.path.dirname(self.lock_file), exist_ok=True)
+            fd = os.open(self.lock_file, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
+            if fd is not None:
+                os.close(fd)
+            return None
+
+    # ------------------------------------------------------ what you click --
+    def look(self):
+        """Is there a saved setup? Only reads the file: no thread, no network."""
+        if self.run:
+            return
+        self.name, self.account = "", None
+        try:
+            d = self.read_file()[0]
+            self.name, self.account = d["name"], d["user"]
+            self.set_state("saved")
+        except FileNotFoundError:
+            self.set_state("off")
+        except (OSError, ValueError):
+            self.set_state("file")
+
+    def connect(self):
+        """The click on "Connect as NAME"."""
+        shown = self.name, self.account
+        self.look()
+        if self.state != "saved" or shown[0] and shown != (self.name, self.account):        # not the account that you clicked on
+            return False
+        lock = self.take_lock()
+        if lock is None:
+            self.set_state("window")
+            return False
+        try:
+            d, stamp = self.read_file()
+        except (OSError, ValueError):
+            os.close(lock)
+            self.set_state("file")
+            return False
+        if (d["name"], d["user"]) != (self.name, self.account):
+            os.close(lock)
+            self.set_state("changed")
+            return False
+        self.begin(TelegramRun(d["token"], d["user"], d["name"], stamp, lock))
+        return True
+
+    def setup(self, text):
+        """A pasted token, perhaps with BotFather's whole message around it. False: there is none in it, and nothing is sent."""
+        found = set(TOKEN_RE.findall(text or ""))
+        if len(found) != 1 or self.on:
+            return False
+        self.end(self.run, "off")
+        lock = self.take_lock()
+        if lock is None:
+            self.set_state("window")
+            return True
+        self.begin(TelegramRun(found.pop(), lock=lock))
+        return True
+
+    def begin(self, run):
+        with self.cv:
+            self.clear()
+            self.run, self.bot, self.code, self.warning = run, "", "", ""
+        self.set_state("connecting", run)
+        run.sender = threading.Thread(target=self.guard, args=(run, self.send_all), daemon=True)
+        run.sender.start()
+        threading.Thread(target=self.guard, args=(run, self.listen), daemon=True).start()
+
+    def guard(self, run, work):
+        try:
+            work(run)
+        except Exception as e:  # noqa: BLE001      (never a traceback: it could show an address with the token)
+            print("mosaic-term: Telegram stopped:", type(e).__name__, file=sys.stderr)
+            self.end(run, "failed")
+
+    def new_code(self):
+        with self.cv:
+            if self.run and not self.run.user:
+                self.run.coded = True
+                self.code, self.code_at, self.wrong, self.run.person = secrets.token_urlsafe(8), clock(), 0, None
+                self.set_state("pairing", self.run)
+
+    def seconds_left(self):
+        return max(0, int(CODE_MINUTES * 60 - since(self.code_at))) if self.code else 0
+
+    def confirm(self, yes):
+        """Your answer to "Is this you?". Only now the token is written down."""
+        with self.cv:
+            run = self.run
+            if not run or not run.person or run.user:
+                return False
+            person, run.person = run.person, None
+            if not yes:
+                self.code = ""
+                self.set_state("pairing", run)
+                return False
+        try:
+            self.write_file(run, person["id"], person["name"])
+        except OSError as e:
+            self.set_state("pairing", run, f" The setup can't be saved: {e.strerror}.")
+            return False
+        with self.cv:
+            run.user, run.name, self.name, self.code = person["id"], person["name"], person["name"], ""
+            self.account = person["id"]
+        self.set_state("on", run)
+        self.reply("This chat is now connected to Mosaic. Send /status, /watch or /help.")
+        return True
+
+    def cancel(self):
+        """The setup window was closed: without a finished setup nothing remains."""
+        if self.run and not self.run.user:
+            self.end(self.run, "off")
+
+    def pause(self):
+        """Stop in this window, so that another one can take over. The setup stays."""
+        self.wipe(self.end(self.run, "saved"))
+
+    def disconnect(self):
+        """Forget everything."""
+        run = self.run
+        if not run:
+            lock = self.take_lock()
+            if lock is None:
+                self.set_state("window")
+                return
+            os.close(lock)
+        ended = self.end(run, "off")
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(self.file)
+        self.name = self.warning = ""
+        self.set_state("off")
+        self.wipe(ended)
+
+    def close(self):
+        """The Mosaic window closes."""
+        run = self.run
+        threads, end = [self.wipe(self.end(run, "off"))] + ([run.sender] if run and run.photo else []), time.monotonic() + 1
+        for thread in filter(None, threads):
+            thread.join(max(0, end - time.monotonic()))
+
+    def end(self, run, state):
+        """Stop the threads, free the lock, void every button. Gives back what wipe() needs."""
+        with self.cv:
+            if not run or run is not self.run:
+                return None
+            pictures, self.run = list(self.pictures), None
+            self.clear()
+            self.code = ""
+            run.stop.set()
+            self.cv.notify_all()
+            if run.lock is not None:
+                os.close(run.lock)
+            sockets = list(run.sockets)
+        for s in sockets:
+            self.hang_up(s)
+        self.set_state(state)
+        return run, pictures
+
+    def wipe(self, ended, here=False):
+        """Delete the pictures in the chat: one try, in a thread of its own unless `here`."""
+        if not ended or not ended[1] or not ended[0].user:
+            return None
+        run, ids = TelegramRun(ended[0].token), ended[1]
+
+        def delete():
+            with contextlib.suppress(TelegramError):
+                self.call(run, "deleteMessages", {"chat_id": ended[0].user, "message_ids": ids[-100:]})
+        if here:
+            return delete()
+        thread = threading.Thread(target=self.guard, args=(run, lambda _run: delete()), daemon=True)
+        thread.start()
+        return thread
+
+    # ----------------------------------------------------------- the network --
+    @staticmethod
+    def scrub(text, token=""):
+        text = str(text)
+        for secret in filter(None, (token, urllib.parse.quote(token, safe=""))):
+            text = text.replace(secret, "[token]")
+        return re.sub(r"\d+(:|%3[aA])[\w-]{30,}", "[token]", text)
+
+    @staticmethod
+    def hang_up(s):
+        with contextlib.suppress(OSError):          # below TLS: the other thread may be reading right now
+            socket.socket.shutdown(s, socket.SHUT_RDWR)
+
+    def call(self, run, method, fields, photo=None, wait=15):
+        """One request, one connection. Raises TelegramError, never with the token in it or behind it."""
+        import http.client                  # here, so that a Mosaic without Telegram doesn't load them
+        import ssl
+        if photo is None:
+            kind, body = "application/json", json.dumps(fields).encode()
+        else:
+            edge = secrets.token_hex(16)
+            kind, rows = f"multipart/form-data; boundary={edge}", []
+            for name, value in fields.items():
+                value = value if isinstance(value, str) else json.dumps(value)
+                rows.append(f'--{edge}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode())
+            rows.append(f'--{edge}\r\nContent-Disposition: form-data; name="photo"; filename="pane.png"\r\n'
+                        "Content-Type: image/png\r\n\r\n".encode() + photo + f"\r\n--{edge}--\r\n".encode())
+            body = b"".join(rows)
+        problem, status, data, conn, s, timer = None, 0, b"", None, None, None
+        try:
+            if self.address:
+                conn = http.client.HTTPConnection(*self.address, timeout=10)
+            else:
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)       # checks name and certificate; create_default_context would
+                context.load_default_certs()                            # also write the keys to a file when SSLKEYLOGFILE says so
+                conn = http.client.HTTPSConnection("api.telegram.org", timeout=10, context=context)
+            conn.connect()
+            s = conn.sock
+            s.settimeout(wait)
+            timer = threading.Timer(wait + 5, self.hang_up, [s])        # an answer that drips in doesn't hold us for ever
+            timer.daemon = True
+            timer.start()
+            with self.cv:
+                if photo is None:           # a picture on its way is not cut off: we need its number to delete it
+                    run.sockets.add(s)
+            if run.stop.is_set():
+                raise OSError("stopped")
+            conn.request("POST", f"/bot{run.token}/{method}", body, {"Content-Type": kind, "Connection": "close"})
+            answer = conn.getresponse()
+            status, data = answer.status, answer.read(1_000_001)
+        except socket.gaierror:
+            problem = "offline", "no address"
+        except OSError as e:
+            problem = "offline" if e.errno in (errno.ENETUNREACH, errno.ENETDOWN) else "unreachable", self.scrub(e, run.token)
+        except (http.client.HTTPException, ValueError) as e:
+            problem = "failed", type(e).__name__
+        finally:
+            if timer:
+                timer.cancel()
+            with self.cv:
+                run.sockets.discard(s)
+            if conn:
+                conn.close()
+        if problem:                 # raised out here, so that no other error hangs behind it
+            raise TelegramError(*problem)
+        if len(data) > 1_000_000:
+            raise TelegramError("large")
+        if 300 <= status < 400:
+            raise TelegramError("failed", "it sent us elsewhere")
+        try:
+            data = json.loads(data)
+        except (ValueError, RecursionError):
+            data = None
+        if not isinstance(data, dict):
+            raise TelegramError("failed", f"no proper answer ({status})")
+        if data.get("ok") is True and status == 200:
+            return data.get("result")
+        code = data.get("error_code")
+        code, more = code if type(code) is int else status, data.get("parameters")
+        wait = more.get("retry_after") if isinstance(more, dict) else 0
+        raise TelegramError(code, self.scrub(data.get("description", ""), run.token)[:300], min(3600, max(1, wait)) if is_number(wait) else 1)
+
+    def trouble(self, run, e, failures):
+        """Show what is wrong and say how long to wait; None: it is over."""
+        if e.kind in (401, 404, 421):
+            self.end(run, "token")
+            return None
+        if e.kind in (409, "webhook"):
+            state = "webhook" if e.kind == "webhook" or "webhook" in e.words.lower() else "busy"
+            if self.state != state:
+                self.warning = TELEGRAM_WORDS[state] if run.user else ""
+            self.set_state(state, run)
+            self.void_allows()
+        elif e.kind == 429:
+            return e.wait
+        else:
+            self.set_state(e.kind if e.kind in ("offline", "unreachable") else "failed", run)
+        return min(60, 2 ** min(failures, 6)) * (0.8 + secrets.randbelow(400) / 1000)
+
+    # ------------------------------------------------------------ listening --
+    def listen(self, run):
+        step, offset, limit, failures, kinds = 0, None, 10, 0, ["message", "callback_query"]
+        while not run.stop.is_set():
+            if not self.unchanged(run):
+                return
+            try:
+                if step == 0:
+                    me = self.call(run, "getMe", {})
+                    self.bot = plain((me if isinstance(me, dict) else {}).get("username") or "", 40)
+                    step = 1
+                if step == 1:
+                    hook = self.call(run, "getWebhookInfo", {})
+                    if isinstance(hook, dict) and hook.get("url"):
+                        raise TelegramError("webhook")
+                    step = 2
+                skip = step == 2                        # what came before the start doesn't count
+                asked = {"timeout": 0 if skip else 25, "limit": 1 if skip else limit, "allowed_updates": kinds}
+                if skip or offset is not None:          # not needed once it is confirmed; after a quiet week the numbers start anywhere
+                    asked["offset"] = -1 if skip else offset
+                got = self.call(run, "getUpdates", asked, wait=15 if skip else 35)
+            except TelegramError as e:
+                if run.stop.is_set():
+                    return
+                if e.kind == "large" and step == 3:     # somebody sends huge messages: smaller bites, then over them
+                    limit, step = 1, 2 if limit == 1 else 3
+                    continue
+                pause = self.trouble(run, e, failures)
+                if pause is None:
+                    return
+                if e.kind in (409, "webhook"):
+                    step = min(step, 1)
+                failures += 1
+                run.stop.wait(pause)
+                continue
+            failures = 0
+            got = [u for u in got if isinstance(u, dict) and type(u.get("update_id")) is int] if isinstance(got, list) else []
+            offset = max(u["update_id"] for u in got) + 1 if got else None
+            if run.stop.is_set() or not self.unchanged(run):
+                return
+            if skip:
+                step = 3
+            elif got:
+                limit = 10
+            if run.user:
+                self.set_state("on", run)
+            elif not run.coded:
+                self.new_code()
+            elif self.state not in ("pairing", "person"):
+                self.set_state("person" if run.person else "pairing", run)
+            for u in [] if skip else got:
+                with contextlib.suppress(KeyError, TypeError, ValueError, AttributeError):          # not built like a real one
+                    if isinstance(u.get("callback_query"), dict):
+                        self.pressed(run, u["callback_query"])
+                    elif isinstance(u.get("message"), dict):
+                        self.message(run, u["message"])
+
+    @staticmethod
+    def sender(m):
+        """The id of the person who wrote this directly to the bot, in a private chat; None for everything else."""
+        who, chat = m.get("from"), m.get("chat")
+        if not isinstance(who, dict) or not isinstance(chat, dict) or type(who.get("id")) is not int or who.get("is_bot") is not False:
+            return None
+        if chat.get("type") != "private" or type(chat.get("id")) is not int or chat["id"] != who["id"]:
+            return None
+        odd = ("forward_origin", "forward_from", "forward_from_chat", "forward_sender_name", "forward_date", "via_bot", "edit_date", "sender_chat",
+               "external_reply", "business_connection_id", "sender_business_bot", "guest_query_id", "is_automatic_forward")
+        return None if any(k in m for k in odd) else who["id"]
+
+    def message(self, run, m):
+        who, text = self.sender(m), m.get("text")
+        if who is None or run.user and who != run.user:
+            return
+        text = text if isinstance(text, str) else ""
+        if not run.user:
+            self.pair(run, m["from"], text)
+            return
+        to = m.get("reply_to_message")
+        if isinstance(to, dict):
+            with self.cv:
+                sent = self.sent.get(to.get("message_id"))
+                if sent and sent["number"]:
+                    if not sent["open"]:
+                        self.reply(f"Question {sent['number']} is not open any more.")
+                        return
+                    if whole(to) != sent["whole"]:                      # not the question that we sent
+                        self.tampered(run, {sent["group"]})
+                        return
+                    self.answered(run, sent["number"], text)
+                    return
+        if is_number(m.get("date")) and time.time() - m["date"] > 600:
+            return
+        word = text.strip().lower()
+        if word in ("/status", "/watch"):
+            self.tell(run, word[1:])
+        else:
+            self.reply("Send /status for all panes or /watch for pictures. To answer a question, reply to its message.")
+
+    def answered(self, run, number, text):
+        text = "".join(c for c in " ".join(text.split()) if c.isprintable())
+        if len(text) > 3000:
+            self.reply("Too long: at most 3000 characters. Nothing was answered.")
+        elif text:
+            self.tell(run, "reply", {"number": number, "text": text})
+
+    def pair(self, run, who, text):
+        found = re.fullmatch(r"/start ([A-Za-z0-9_-]{11})", text.strip())
+        with self.cv:
+            if run.person or not self.code or not self.seconds_left():
+                return
+            if not found:                               # /start alone is what the Start button sends
+                if text.strip() != "/start":
+                    self.tell(run, "odd")
+                return
+            if not hmac.compare_digest(found.group(1).encode(), self.code.encode()):
+                self.wrong += 1
+                if self.wrong >= CODE_TRIES:
+                    self.code = ""
+                self.tell(run, "wrong", {"left": CODE_TRIES - self.wrong})
+                return
+            name = " ".join(str(who[k]) for k in ("first_name", "last_name") if who.get(k)) + (f" @{who['username']}" if who.get("username") else "")
+            run.person, self.code = {"id": who["id"], "name": plain(name.strip() or who["id"], 60)}, ""
+            self.put(self.messages, {"kind": "text", "chat": who["id"], "parts": ["Look at the computer and click Connect there."]})
+        self.set_state("person", run)
+        self.tell(run, "person", dict(run.person))
+
+    def pressed(self, run, q):
+        m = q.get("message")
+        if not run.user or not isinstance(m, dict) or "inline_message_id" in q or not isinstance(q.get("id"), str):
+            return
+        who, chat = q.get("from"), m.get("chat")
+        if who.get("id") != run.user or type(who["id"]) is not int or who.get("is_bot") is not False \
+                or chat.get("id") != run.user or chat.get("type") != "private":
+            return
+        mid, value, words = m.get("message_id"), q.get("data"), ""
+        with self.cv:
+            button = self.buttons.get(value) if isinstance(value, str) else None
+            if button and button["message"] is None:                    # pressed before we have read the answer to our own message
+                self.cv.wait_for(lambda: button["message"] is not None or run.stop.is_set(), 3)
+                button = self.buttons.get(value)
+            sent = self.sent.get(mid) if type(mid) is int else None
+            keys = m.get("reply_markup")
+            rows = [[(b.get("text"), b.get("callback_data")) for b in row] for row in keys["inline_keyboard"]] if isinstance(keys, dict) else []
+            text = m.get("text", m.get("caption"))
+            same = sent and text in sent["texts"] and rows in sent["rows"]
+            if same and sent["open"] and str(sent["group"]).startswith("check:"):
+                same = whole(m) == sent["whole"]
+            if not (same and button and button["message"] == mid and since(button["since"]) < button["seconds"]):
+                odd = {sent["group"]} if sent and sent["open"] and not same else set()
+                odd |= {button["group"]} if button and button["message"] != mid else set()
+                odd = {group for group in odd if str(group).startswith("check:")}   # pictures and lists we may be editing right now
+                if odd:                                 # somebody has the token: nothing of this counts any more
+                    self.tampered(run, odd)
+                elif button and button["kind"] == "check":
+                    self.void(button["group"], "The 15 minutes are over. " + COMPUTER)
+                self.put(self.quick, {"kind": "answer", "id": q["id"], "words": "This button is no longer valid."})
+                if type(mid) is int:
+                    self.buttons.pop(value, None)
+                    self.redo_buttons(mid)
+                return
+            kind, data = button["kind"], button["data"]
+            if kind == "refresh":
+                if time.monotonic() - sent["looked"] < 3:
+                    words = "One moment: at most every 3 seconds."
+                else:
+                    sent["looked"] = time.monotonic()
+                    self.tell(run, "picture", dict(data, again=mid))
+            else:
+                for v in [v for v, b in self.buttons.items() if v == value or kind == "check" and b["group"] == button["group"]]:
+                    del self.buttons[v]
+                if kind == "picture":
+                    self.redo_buttons(mid)
+                self.tell(run, kind, dict(data, sent=button["since"]) if kind == "check" else dict(data, again=None))
+            self.put(self.quick, {"kind": "answer", "id": q["id"], "words": words})
+
+    def tampered(self, run, groups):
+        """Somebody else has the token. Nothing of these messages counts any more; the phone and the window say so."""
+        for group in groups:
+            self.void(group, TAMPERED)
+        self.warning = TAMPERED
+        self.tell(run, "state", {"state": self.state})
+
+    # ---------------------------------------------- what the window gives us --
+    def put(self, where, item):
+        with self.cv:
+            if not self.run:
+                return
+            item.setdefault("made", clock())
+            where.append(item)
+            while len(where) > 200:
+                where.popleft()
+            self.cv.notify_all()
+
+    def event(self, text, watch=None, file=None):
+        """One line about a pane. Lines of a few seconds become one message."""
+        with self.cv:
+            if not self.on:
+                return
+            line = plain(text, 80) + (f" · {plain(file, 40)}" if file and watch else "")
+            self.told = {old: at for old, at in self.told.items() if since(at) < 120}
+            if line not in self.told:                   # an agent can signal without end
+                self.told[line] = clock()
+                self.lines.append((clock(), line, watch, plain(text.split(":")[0], 30)))
+            if len(self.lines) > 50:
+                self.lines.pop(0)
+                self.more += 1
+            self.cv.notify_all()
+
+    def reply(self, text, lines=()):
+        """An answer to what you wrote; lines: names and states."""
+        with self.cv:
+            if sum(not m.get("group") for m in self.messages) < 5:
+                shown = "\n".join(plain(x, 80) for x in lines)[:3500]
+                self.put(self.messages, {"kind": "text", "parts": [text] + (["\n", (shown,)] if shown else [])})
+
+    def too_many(self):
+        """At most 10 checks and questions an hour: agents must not tire you out."""
+        while self.asked and since(self.asked[0]) > 3600:
+            self.asked.popleft()
+        if len(self.asked) >= 10:
+            return True
+        self.asked.append(clock())
+        return False
+
+    def check(self, id, command, root, folder):
+        with self.cv:
+            if not self.on:
+                return
+            if self.too_many():
+                self.event("A check waits for you: decide at the computer")
+                return
+            group, why = f"check:{id}", unseen(command, folder, root)
+            waiting = {b["group"] for b in self.buttons.values() if b["kind"] == "check" and b["data"]["allow"] and since(b["since"]) < b["seconds"]}
+            if not why and len(waiting | {m["group"] for m in self.messages if m.get("allow")}) >= 3:
+                why = "three others wait already"
+            data = {"id": id, "command": command, "root": root, "folder": folder}
+            where = ["\nin this folder:\n", (plain(folder, 300) if why else folder,)]
+            if root != folder:
+                where += ["\nof this project:\n", (plain(root, 300) if why else root,)]
+            if why:
+                parts = [f"A check waits for you. Decide at the computer: {why}.\n", (plain(command, 1000) or "?",), *where]
+            else:
+                parts = ["A check waits for you. Mosaic would run this command:\n", (command,), *where,
+                         "\nYou see the command, not the files it runs. Allow once counts for this folder, for 15 minutes. "
+                         "Nothing is decided until this message changes."]
+            buttons = [[("Refuse", "check", dict(data, allow=False), group, CHECK_SECONDS)]]
+            if not why:
+                buttons[0].insert(0, ("Allow once", "check", dict(data, allow=True), group, CHECK_SECONDS))
+            self.put(self.messages, {"kind": "text", "parts": parts, "group": group, "buttons": buttons, "allow": not why, "must": [command, folder, root]})
+
+    def question(self, number, asker, text):
+        with self.cv:
+            if not self.on:
+                return
+            if self.too_many():
+                self.event(f"Question {number} waits for you: answer at the computer")
+                return
+            self.put(self.messages, {"kind": "text", "group": f"question:{number}", "number": str(number), "parts": [
+                f"Question {number}, written by an agent. Never send passwords.\n", (f"{plain(asker, 40)} asks: {plain(text, 1500)}",),
+                "\nReply to this message to answer it."]})
+
+    def watch_list(self, panes):
+        if not panes:
+            self.reply("No pane is watched. Click the paper plane in the title bar of a pane first.")
+            return
+        rows = [[(plain(name, 40), "picture", {"watch": watch}, f"watch:{watch}", PICTURE_SECONDS)] for watch, name in panes]
+        self.put(self.messages, {"kind": "text", "parts": ["Which pane do you want to see?"], "buttons": rows})
+
+    def picture(self, watch, name, surface, again=None):
+        """surface: drawn just now. It becomes a file in the sending thread."""
+        group = f"watch:{watch}"
+        with self.cv:
+            if again is not None and not (self.sent.get(again) or {}).get("open"):
+                return
+            for old in [m for m in self.messages if m.get("surface") and m["group"] == group and m["again"] == again]:
+                self.messages.remove(old)
+            self.put(self.messages, {
+                "kind": "photo", "group": group, "surface": surface, "again": again, "parts": [(plain(name, 40),), time.strftime("\n%H:%M:%S")],
+                "buttons": [[("Refresh", "refresh", {"watch": watch}, group, PICTURE_SECONDS)]]})
+
+    def unwatch(self, watch):
+        """No picture of this pane goes out from now on, and those in the chat are deleted."""
+        self.void(f"watch:{watch}", None)
+
+    def void(self, group, words):
+        """This is settled: its buttons are dead at once, and the message says how it ended."""
+        with self.cv:
+            for v in [v for v, b in self.buttons.items() if b["group"] == group]:
+                del self.buttons[v]
+            for m in [m for m in self.messages if m.get("group") == group]:
+                self.messages.remove(m)
+            self.closed[group] = words
+            while len(self.closed) > 300:
+                self.closed.popitem(last=False)
+            for mid, sent in list(self.sent.items()):
+                self.settle(mid, sent)
+
+    def settle(self, mid, sent):
+        """Bring a message in the chat in line with what was settled meanwhile."""
+        if sent["group"] in self.closed and sent["open"]:
+            sent["open"], words = False, self.closed[sent["group"]]
+            if sent["photo"]:
+                self.delete([mid])
+            else:
+                self.put(self.edits, {"kind": "edit", "message": mid, "parts": sent["parts"] + ["\n\n" + words]})
+        elif not sent["group"]:
+            self.redo_buttons(mid)
+
+    def redo_buttons(self, mid):
+        """Leave only the buttons that still work."""
+        sent = self.sent.get(mid)
+        rows = [[b for b in row if b[1] in self.buttons] for row in sent["rows"][-1]] if sent else []
+        rows = [row for row in rows if row]
+        if sent and rows == sent["rows"][-1] or sent and not sent["open"]:
+            return
+        if sent:
+            sent["rows"] = sent["rows"][-2:] + [rows]
+        self.put(self.edits, {"kind": "markup", "message": mid, "rows": rows})
+
+    def delete(self, ids):
+        for mid in ids:
+            self.pictures.pop(mid, None)
+        if ids:
+            self.put(self.quick, {"kind": "delete", "messages": ids[-100:]})
+
+    def void_allows(self):
+        """Somebody else may be taking the taps: nothing can be allowed with the buttons that are out."""
+        with self.cv:
+            for group in {b["group"] for b in self.buttons.values() if b["kind"] == "check"} | {m["group"] for m in self.messages if m.get("allow")}:
+                self.void(group, "Something else used this bot. " + COMPUTER)
+
+    # -------------------------------------------------------------- sending --
+    def next_item(self, run):
+        """(what to send now, how long to wait for it). Called with the lock held."""
+        now = time.monotonic()
+        if now < self.held:
+            return None, self.held - now
+        old = [mid for mid, at in self.pictures.items() if since(at) > PICTURE_SECONDS]
+        for mid in old:
+            if mid in self.sent:
+                self.sent[mid]["open"] = False
+        self.delete(old)
+        if self.quick and run.user:
+            return self.quick.popleft(), 0
+        while self.sends and now - self.sends[0] > 60:
+            self.sends.popleft()
+        pause = max(self.sends[-1] + 1 - now, self.sends[0] + 60 - now if len(self.sends) >= 20 else 0) if self.sends else 0
+        queues = [q for q in (self.edits, self.messages) if q and (run.user or q[0].get("chat"))]
+        if queues:
+            return (None, pause) if pause > 0 else (queues[0].popleft(), 0)
+        if self.lines and run.user:
+            pause = max(pause, 3 - since(self.lines[0][0]))
+            return (None, pause) if pause > 0 else (self.pack_lines(), 0)
+        return None, 30
+
+    def pack_lines(self):
+        """All waiting lines as one message; what is older than an hour is only counted."""
+        lines, lost, self.lines, self.more = self.lines, self.more, [], 0
+        new, size = [x for x in lines if since(x[0]) <= 3600], 0
+        for n, x in enumerate(new):                 # the rest goes into the next message
+            size += utf16(x[1]) + 1
+            if size > 3800:
+                self.lines, lines, new = new[n:], [x for x in lines if x not in new[n:]], new[:n]
+                break
+        shown, more = "\n".join(x[1] for x in new), lost + len(lines) - len(new)
+        parts = [(shown,)] if shown else []
+        if more:
+            parts.append(("\n" if shown else "") + f"and {more} more. Send /status to see how things are now.")
+        watched = {watch: name for _at, _text, watch, name in new if watch}
+        return {"kind": "text", "parts": parts, "lines": lines, "lost": lost, "made": clock(), "buttons": [
+            [(f"Picture of {name}", "picture", {"watch": watch}, f"watch:{watch}", PICTURE_SECONDS)] for watch, name in list(watched.items())[:10]]}
+
+    def send_all(self, run):
+        while not run.stop.is_set():
+            with self.cv:
+                item, pause = self.next_item(run)
+                if not item:
+                    self.cv.wait(max(0.02, min(pause, 30)))
+                    continue
+                if item["kind"] not in ("answer", "delete"):
+                    self.sends.append(time.monotonic())
+            if not self.unchanged(run):
+                return
+            try:
+                self.send(run, item)
+                self.failures = 0
+            except TelegramError as e:
+                if run.stop.is_set():
+                    return
+                self.not_sent(run, item, e)
+
+    def not_sent(self, run, item, e):
+        if e.kind == 401:
+            self.end(run, "token")
+            return
+        with self.cv:
+            if e.kind in ("offline", "unreachable", "failed", "large", 429) or type(e.kind) is int and e.kind >= 500:       # try again later
+                self.failures += 1
+                self.held = time.monotonic() + (e.wait if e.kind == 429 else min(60, 2 ** min(self.failures - 1, 6)))
+                if "lines" in item:
+                    self.lines[:0], self.more = item["lines"], self.more + item["lost"]
+                elif item["kind"] in ("answer", "delete"):
+                    if since(item["made"]) < 60 or item["kind"] == "delete":
+                        self.quick.appendleft(item)
+                elif item["kind"] in ("edit", "markup"):
+                    self.edits.appendleft(item)
+                elif item.get("group") not in self.closed and (item.get("group") or since(item["made"]) < 3600):
+                    self.messages.appendleft(item)
+            elif item.get("group") and item["kind"] == "text":          # refused: never lose a check or question without a word
+                self.event("Something waits for you that could not be sent: look at the computer")
+            elif item["kind"] == "photo":
+                self.reply("The picture could not be sent.")
+
+    def send(self, run, item):
+        chat, kind = item.get("chat") or run.user, item["kind"]
+        if kind == "answer":
+            self.call(run, "answerCallbackQuery", {"callback_query_id": item["id"], "text": item["words"]})
+            return
+        if kind == "delete":
+            self.call(run, "deleteMessages", {"chat_id": chat, "message_ids": item["messages"]})
+            return
+        if kind == "markup":
+            self.call(run, "editMessageReplyMarkup", {"chat_id": chat, "message_id": item["message"], "reply_markup": self.keyboard(item["rows"])})
+            return
+        text, entities = compose(item["parts"])
+        quiet = {"link_preview_options": {"is_disabled": True}}
+        if kind == "edit":
+            self.call(run, "editMessageText", {"chat_id": chat, "message_id": item["message"], "text": text, "entities": entities, **quiet})
+            return
+        photo = None
+        if kind == "photo":
+            if since(item["made"]) > 60:
+                self.reply("The picture was too old to send. Ask again.")
+                return
+            out = io.BytesIO()
+            item["surface"].write_to_png(out)
+            photo = out.getvalue()
+            if len(photo) > 9_900_000:
+                self.reply("The picture is too large for Telegram.")
+                return
+        group, again = item.get("group"), item.get("again")
+        with self.cv:
+            if run is not self.run or group and group in self.closed:
+                return
+            rows, values = [], []
+            for row in item.get("buttons") or []:
+                rows.append([])
+                for label, what, data, its_group, seconds in row:
+                    if its_group in self.closed:
+                        continue
+                    value = secrets.token_urlsafe(18)
+                    self.buttons[value] = {"kind": what, "data": data, "group": its_group, "message": None, "since": clock(), "seconds": seconds}
+                    values.append(value)
+                    rows[-1].append((label, value))
+            rows = [row for row in rows if row]
+            for v in list(self.buttons)[:max(0, len(self.buttons) - 200)]:
+                del self.buttons[v]
+        fields = {"chat_id": chat}
+        if rows:
+            fields["reply_markup"] = self.keyboard(rows)
+        if again is not None:
+            media = {"type": "photo", "media": "attach://photo", "caption": text, "caption_entities": entities}
+            method, fields = "editMessageMedia", dict(fields, message_id=again, media=media)
+        elif photo:
+            method, fields = "sendPhoto", dict(fields, caption=text, caption_entities=entities, protect_content=True)
+        else:
+            method, fields = "sendMessage", dict(fields, text=text, entities=entities, protect_content=True, **quiet)
+        run.photo = bool(photo)
+        try:
+            got = self.call(run, method, fields, photo, 60 if photo else 15)
+        except TelegramError:
+            run.photo = False
+            with self.cv:
+                for v in values:
+                    self.buttons.pop(v, None)
+            raise
+        got = got if isinstance(got, dict) else {}
+        mid, shown = got.get("message_id"), got.get("caption" if photo else "text")
+        if photo and type(mid) is int and run.stop.is_set():
+            self.wipe((run, [mid]), here=True)
+            return
+        run.photo = False
+        with self.cv:
+            if run is not self.run:
+                return
+            sound = type(mid) is int and isinstance(shown, str) and all(x in shown for x in item.get("must", []) if item.get("allow"))
+            before = self.sent.get(mid) or {}
+            sent = {"group": group, "number": item.get("number"), "photo": bool(photo), "parts": item["parts"], "open": True, "looked": time.monotonic(), "whole": whole(got),
+                    "texts": before.get("texts", [])[-2:] + [shown], "rows": before.get("rows", [])[-2:] + [rows]}
+            for v in values:
+                if v in self.buttons and sound:
+                    self.buttons[v]["message"] = mid
+                else:
+                    self.buttons.pop(v, None)
+            for v in [v for v, b in self.buttons.items() if b["message"] == mid and all(v != key for rows in sent["rows"] for row in rows for _l, key in row)]:
+                del self.buttons[v]
+            if type(mid) is int:
+                self.sent[mid] = sent
+                self.sent.move_to_end(mid)
+                while len(self.sent) > 300:
+                    self.sent.popitem(last=False)
+                if photo:
+                    self.pictures[mid] = item["made"]
+                if group and not sound:
+                    self.void(group, "Telegram changed this message. " + COMPUTER)
+                self.settle(mid, sent)
+            self.cv.notify_all()
+
+    @staticmethod
+    def keyboard(rows):
+        return {"inline_keyboard": [[{"text": label, "callback_data": value} for label, value in row] for row in rows]}
+
+
+class Phone:
+    """The window's side of Telegram: what is told, and what may be done from there. No request and no command leads here."""
+
+    def __init__(self, app):
+        self.app, self.link, self.setup = app, None, None
+        self.known, self.asked, self.warned = None, {}, ""    # task -> state at the last look; question -> (first seen, sent)
+        if os.path.lexists(os.path.join(TELEGRAM_FOLDER, "telegram.json")):
+            self.make_link()
+
+    def make_link(self):
+        if not self.link:
+            self.link = TelegramLink(TELEGRAM_FOLDER, self.says)
+            self.link.look()
+        return self.link
+
+    @property
+    def on(self):
+        return bool(self.link and self.link.on)
+
+    def offer(self):
+        """After a start: nothing is sent until you click."""
+        if self.link and self.link.state == "saved" and not self.app.banner.get_visible():
+            self.app.show_banner(f"Telegram: not connected. Connect as {self.link.name} (account id {self.link.account})?", [
+                ("CONNECT", lambda: real_click() and (self.app.banner.hide(), self.link.connect() or self.open()))])
+
+    def open(self):
+        if not real_click():
+            return
+        self.make_link()
+        if not self.setup:
+            self.setup = TelegramSetup(self)
+        self.setup.present()
+
+    def close(self):
+        if self.link:
+            self.link.close()
+
+    # ------------------------------------------------- what comes from there --
+    def says(self, kind, data):
+        link, app = self.link, self.app
+        if kind in ("state", "wrong", "odd", "person"):
+            if kind == "state":
+                self.show_buttons()
+                if not self.on:
+                    self.forget()
+                if link.warning and link.warning != self.warned:
+                    app.show_banner("Telegram: " + link.warning, [], lambda: (setattr(link, "warning", ""), setattr(self, "warned", ""), app.banner.hide()))
+                self.warned = link.warning
+            if self.setup:
+                self.setup.refresh(kind, data)
+        elif not self.on:
+            return
+        elif kind == "status":
+            link.reply("Your panes:", [f"{app.pane_label(p)}: {self.state_of(p)}" for p in app.panes])
+        elif kind == "watch":
+            self.look_at_watched()
+            link.watch_list([(p.watch, app.pane_label(p)) for p in app.panes if p.watch])
+        elif kind == "picture":
+            self.look_at_watched()
+            p = next((p for p in app.panes if p.watch and p.watch == data["watch"]), None)
+            surface = self.draw(p) if p else None
+            if surface:
+                link.picture(p.watch, app.pane_label(p), surface, data.get("again"))
+            else:
+                link.reply("This pane can't be drawn right now. Bring it to the front on the computer." if p else "This pane is not watched any more.")
+        elif kind == "check":
+            self.decide(data)
+        elif kind == "reply":
+            number = data["number"]
+            try:
+                app.on_reply(number, data["text"])
+            except ValueError:
+                link.void(f"question:{number}", "This was already answered at the computer.")
+            else:
+                link.void(f"question:{number}", "Answered from your phone.")
+
+    def decide(self, data):
+        """A decision from the phone counts for exactly the question that is open now, and only there."""
+        app, group = self.app, f"check:{data['id']}"
+        key, folder = (data["root"], data["command"]), data["folder"]
+        question = app.checks.get(key)
+        if not question or question["id"] != data["id"] or question["cwd"] != folder:
+            self.link.void(group, "This is not open any more.")
+        elif not data["allow"]:
+            app.decide_check(key, "refuse", folder)
+        elif since(data["sent"]) >= CHECK_SECONDS or unseen(data["command"], folder, data["root"]) or app.over_budget() \
+                or os.path.realpath(folder) != folder or not os.path.isdir(folder) or project_root(folder) != data["root"]:
+            self.link.void(group, "Not allowed: something has changed. " + COMPUTER)
+        else:
+            app.decide_check(key, "once", folder, data["sent"])
+
+    def decided(self, id, words):
+        if self.link:
+            self.link.void(f"check:{id}", words)
+
+    # ------------------------------------------------------- what goes there --
+    def event(self, p, name, state, file=None):
+        if self.on:
+            p = next((q for q in self.app.panes if q.idx + 1 == p), None) if type(p) is int else p
+            self.link.event(f"{plain(name, 40)}: {state}", p.watch if p else None, file)
+
+    def state_of(self, p):
+        if p.turn == "approval":
+            return "needs your approval"
+        if p.is_idle():
+            return "no agent"
+        return "stuck?" if p.stuck() else {"working": "working", "done": "finished its turn"}.get(p.turn, "running")
+
+    def round(self):
+        """Every second: questions, checks and watched panes."""
+        if not self.on:
+            self.forget()
+            return
+        app, now = self.app, time.monotonic()
+        self.look_at_watched()
+        for (root, command), question in app.checks.items():
+            if app.over_budget():
+                if question.get("told"):
+                    question["told"] = False
+                    self.link.void(f"check:{question['id']}", "The token budget is used up. " + COMPUTER)
+            elif "told" not in question:
+                question["told"] = True
+                self.link.check(question["id"], command, root, question["cwd"])
+        for number, q in app.questions.items():
+            seen, sent = self.asked.get(number, (now, False))
+            boss = q.get("to")
+            top = boss and (boss.role != "lead" or not any(p.role == "hyper" for p in app.panes))
+            if q["answer"] or q["pane"] not in app.panes:
+                if sent:
+                    self.link.void(f"question:{number}", "Answered at the computer." if q["answer"] else "The pane that asked is closed.")
+                self.asked[number] = (0, False)
+            elif top and not sent and now - seen > 120:
+                self.link.question(number, app.pane_label(q["pane"]), q["text"])
+                self.asked[number] = (seen, True)
+            else:
+                self.asked[number] = (seen, sent)
+
+    def forget(self):
+        """Not connected: every button is dead, so what is still open is told again after the next CONNECT."""
+        self.known, self.asked = None, {n: (seen, False) for n, (seen, _sent) in self.asked.items()}
+        for question in self.app.checks.values():
+            question.pop("told", None)
+
+    def tasks_seen(self, tasks):
+        """From the round that counts tokens. The first look tells nothing."""
+        if not self.on:
+            return
+        now = {t.key: (t.d["state"], t.d.get("given"), bool(t.d.get("over_budget"))) for t in tasks}
+        before, self.known = self.known, now
+        for t in tasks if before is not None else []:
+            state, _given, over = now[t.key]
+            words = {"passed": "passed", "failed": "failed, over budget" if over else "failed", "reported": "reported, no check"}.get(state)
+            if words and before.get(t.key) != now[t.key] and not (t.d.get("window") and self.app.other_window(t.d["window"])):
+                self.event(t.d["pane"], t.d["who"], words, os.path.basename(t.path))
+
+    # ------------------------------------------------------- watched panes --
+    def show_buttons(self):
+        for p in self.app.panes:
+            if not self.on:
+                p.set_watch(False)
+            p.watch_btn.set_visible(self.on)
+
+    def look_at_watched(self):
+        """The switch was for the agent that ran then, not for the next one in this pane."""
+        for p in self.app.panes:
+            agent = p.watch and p.agent_now()
+            if agent and agent != p.watched_agent:
+                p.set_watch(False)
+
+    @staticmethod
+    def draw(p):
+        """The visible page of a pane, as it looks now; None when it can't be drawn. Nothing moves on the screen for it."""
+        import cairo
+        term, bg = p.term, rgba(p.app.colors["bg"])
+        w, h = term.get_allocated_width(), term.get_allocated_height()
+        if w < 40 or h < 20 or not term.get_realized():
+            return None
+        full_w, full_h = max(w, h // 15), max(h, w // 15)           # Telegram takes nothing narrower than 1:20
+        scale = min(2, 2560 / max(full_w, full_h))
+        surface = cairo.ImageSurface(cairo.FORMAT_RGB24, int(full_w * scale), int(full_h * scale))
+        cr = cairo.Context(surface)
+        cr.set_source_rgb(bg.red, bg.green, bg.blue)
+        cr.paint()
+        cr.scale(scale, scale)
+        cr.rectangle(0, 0, w, h)
+        cr.clip()
+        if term.get_mapped():
+            term.draw(cr)
+        else:                               # behind another view
+            Vte.Terminal.do_draw(term, cr)
+        surface.flush()
+        data = bytes(surface.get_data())
+        if data == data[:4] * (len(data) // 4) and p.read_lines(200).strip():
+            return None
+        return surface
+
+
+def real_click():
+    """False without a click or key press, and for one that another program sent to the window. More it can't tell: on X11 a program
+    can also move the real pointer."""
+    event = Gtk.get_current_event()
+    return bool(event and not event.send_event)
+
+
+class TelegramSetup(Gtk.Window):
+    """⋮ → Telegram. One step at a time."""
+
+    def __init__(self, phone):
+        super().__init__(transient_for=phone.app, modal=True, title="Telegram", resizable=False)
+        self.phone, self.link, self.step, self.shown, self.note = phone, phone.link, 1, None, ""
+        self.get_style_context().add_class("mosaic")
+        self.set_titlebar(Gtk.HeaderBar(show_close_button=True, title="Telegram"))
+        self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, border_width=22, width_request=560)
+        self.box.get_style_context().add_class("telegram")
+        self.add(self.box)
+        self.connect("destroy", self.on_close)
+        if self.link.state not in ("saved", "on"):
+            self.link.look()
+        self.timer = GLib.timeout_add_seconds(1, self.tick)
+        self.refresh()
+
+    def on_close(self, *_):
+        GLib.source_remove(self.timer)
+        self.phone.setup = None
+        self.link.cancel()
+
+    def tick(self):
+        if self.link.code and self.shown and self.shown[-1] != bool(self.link.seconds_left()):
+            self.refresh()
+        elif self.link.code and getattr(self, "left", None):
+            self.show_time()
+        return True
+
+    def show_time(self):
+        n = self.link.seconds_left()
+        self.left.set_markup(tracked(f"This code works for {n // 60}:{n % 60:02d} more.", THEME["muted"], size="x-small", weight="normal", spacing=300))
+
+    def text(self, words, color="text", size="small"):
+        lab = Gtk.Label(xalign=0, wrap=True, max_width_chars=68, width_chars=68)
+        lab.set_markup(f'<span font_family="monospace" size="{size}" foreground="{THEME.get(color, color)}">{esc(words)}</span>')
+        self.box.pack_start(lab, False, False, 0)
+        return lab
+
+    def button(self, row, words, cb, main=False):
+        b = Gtk.Button(can_focus=False)
+        b.add(Gtk.Label(label=words))
+        b.get_style_context().add_class("paper-btn")
+        if main:
+            b.get_style_context().add_class("play")
+        b.connect("clicked", lambda *_: real_click() and cb())
+        row.pack_start(b, False, False, 0)
+        return b
+
+    def row(self):
+        row = Gtk.Box(spacing=8)
+        self.box.pack_start(row, False, False, 4)
+        return row
+
+    def refresh(self, kind="state", data=None):
+        link = self.link
+        if kind == "wrong":
+            self.note = f"A wrong code was sent. Send exactly: /start {link.code}" if data["left"] else "Too many wrong codes. Click NEW CODE."
+        elif kind == "odd":
+            self.note = "A message came, but not this line. Use COPY."
+        elif kind == "person":
+            self.note = ""
+        state = (link.state, link.words, self.step, self.note, link.code, link.bot, bool(link.seconds_left()))
+        if state == self.shown:
+            return
+        self.shown, self.left = state, None
+        for child in self.box.get_children():
+            child.destroy()
+        run = link.run
+        if link.on:
+            self.connected()
+        elif run and run.person:
+            self.text("Is this you?", "text", "large")
+            self.text(f"{run.person['name']}  (account id {run.person['id']})", "clay", "medium")
+            self.text("Only this account can then ask Mosaic and answer checks. If you don't know it, click NO.", "muted")
+            row = self.row()
+            self.button(row, "CONNECT", lambda: (link.confirm(True), self.refresh()), True)
+            self.button(row, "NO", lambda: (link.confirm(False), self.refresh()))
+        elif link.state in ("saved", "file", "window", "changed") and not run and os.path.lexists(link.file):
+            if link.state in ("saved", "window"):
+                self.text(f"Connect as {link.name} (account id {link.account})?", "text", "medium")
+            row = self.row()
+            if link.state in ("saved", "window"):
+                self.button(row, "CONNECT", lambda: (link.connect(), self.refresh()), True)
+            self.button(row, "DISCONNECT", self.disconnect)
+        else:
+            self.steps(run)
+        words = self.note or link.words
+        if words and link.state != "off" or self.note:
+            self.text(words, "#e6be78" if self.note or link.state not in ("on", "connecting", "pairing", "person", "saved") else "muted")
+        notice = Gtk.Separator()
+        self.box.pack_start(notice, False, False, 6)
+        self.text("Programs running under your account could read the saved token. Messages and pictures pass through Telegram's servers and are not "
+                  "end-to-end encrypted. With the token others can read what the bot sends. Whoever has the token can deceive you with this bot. If in "
+                  "doubt, write /revoke to @BotFather. Use a bot of your own, only for Mosaic.", "muted", "x-small")
+        self.box.show_all()
+        self.resize(1, 1)
+
+    def steps(self, run):
+        link = self.link
+        coded = run and run.coded
+        if coded:
+            self.step = 3
+        elif self.step == 3 or run:
+            self.step = 2
+        self.text("Follow your agents from your phone", "text", "large")
+        self.text("1. Open @BotFather in Telegram, send /newbot and follow its questions. It asks for a name (anything you like) and then for a username "
+                  "that ends in bot. If it is taken, try another. Best do this in Telegram on this computer: then you can copy the token.",
+                  "text" if self.step == 1 else "faint")
+        if self.step == 1:
+            row = self.row()
+
+            def next_step():
+                self.step = 2
+                self.refresh()
+            self.button(row, "OPEN @BotFather", lambda: (open_outside(BOTFATHER), next_step()), True)
+            self.button(row, "I HAVE A TOKEN", next_step)
+            return
+        self.text("2. Paste the token it gives you. It looks like 123456789:Example-Of_A-Token-Not-A-Real-One-0", "text" if self.step == 2 else "faint")
+        if self.step == 2:
+            row = self.row()
+            entry = Gtk.Entry(visibility=False, input_purpose=Gtk.InputPurpose.PASSWORD, width_chars=46, placeholder_text="token")
+            entry.get_style_context().add_class("setup-entry")
+            row.pack_start(entry, True, True, 0)
+
+            def use(*_):
+                text = entry.get_text()
+                entry.set_text("")
+                self.note = "" if link.setup(text) else "That is not a token, nothing was sent. Copy only the token: a number, a colon and a long row of letters."
+                self.refresh()
+            entry.connect("activate", use)
+            self.button(row, "NEXT", use, True)
+            GLib.idle_add(lambda: (entry.get_mapped() and entry.grab_focus(), False)[1])
+            return
+        bot = f"@{link.bot}" if link.bot else "your bot"
+        self.text(f"3. Open {bot} in Telegram (the link to it is in @BotFather's answer), press Start, then send it this line:", "text")
+        if link.code and link.seconds_left():
+            line = f"/start {link.code}"
+            row = self.row()
+            lab = Gtk.Label(selectable=False)
+            lab.set_markup(f'<span font_family="monospace" size="large" weight="bold" foreground="{THEME["clay"]}">{esc(line)}</span>')
+            row.pack_start(lab, False, False, 0)
+            self.button(row, "COPY", lambda: Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(line, -1), True)
+            self.left = self.text("")
+            self.show_time()
+        else:
+            if not self.note:
+                self.text("The code ran out or was refused.", "#e6be78")
+
+            def again():
+                self.note = ""
+                link.new_code()
+                self.refresh()
+            self.button(self.row(), "NEW CODE", again, True)
+
+    def connected(self):
+        link = self.link
+        self.text(f"Connected as {link.name}", "text", "large")
+        self.text(f"Bot: @{link.bot}" if link.bot else "", "muted")
+        self.text("Mosaic tells you when a task passes or fails, when an agent needs you, and asks you about checks. In the chat: /status shows all "
+                  "panes, /watch sends pictures. Only panes whose paper plane you switched on in the title bar can be seen.", "text")
+        row = self.row()
+        self.button(row, "STOP HERE", lambda: (link.pause(), self.refresh()))
+        self.button(row, "DISCONNECT", self.disconnect)
+
+    def disconnect(self):
+        self.link.disconnect()
+        self.step, self.note = 1, ""
+        if self.link.state == "off":
+            self.note = "Disconnected, the token is deleted here. To make it useless everywhere, write /revoke to @BotFather."
+        self.refresh()
+        self.note = ""
+
+
 class Pane:
     def __init__(self, app, idx, spec=None):
         spec = spec or {}
@@ -4772,6 +6148,7 @@ class Pane:
         self.circles, self.alarmed, self.dismissed = [], [], []     # [(episode, what repeats)]; episodes already told, or dismissed
         self.circling = None                            # the conversation they are about
         self.window = None  # set while detached
+        self.watch = self.watched_agent = None          # its random id while its picture may be asked for from Telegram; never saved
 
         self.slot = Gtk.Box()  # cell in the layout: holds body or placeholder
 
@@ -4799,6 +6176,13 @@ class Pane:
         btn.set_tooltip_text("Detach / attach  (Ctrl+Shift+D)")
         btn.connect("clicked", lambda *_: self.toggle_detach())
         header.pack_end(btn, False, False, 0)
+        self.watch_btn = Gtk.Button(relief=Gtk.ReliefStyle.NONE, can_focus=False, no_show_all=True)
+        plane = Gtk.DrawingArea(visible=True, width_request=14, height_request=14, valign=Gtk.Align.CENTER)
+        plane.connect("draw", self.draw_plane)
+        self.watch_btn.add(plane)
+        self.watch_btn.get_style_context().add_class("pane-btn")
+        self.watch_btn.connect("clicked", lambda *_: real_click() and self.set_watch(not self.watch))
+        header.pack_end(self.watch_btn, False, False, 0)
         self.view_btn = Gtk.Button(relief=Gtk.ReliefStyle.NONE, can_focus=False, no_show_all=True,
                                    tooltip_text="Back to the terminal")      # only while showing images
         self.view_btn.add(Gtk.Image.new_from_icon_name("utilities-terminal-symbolic", Gtk.IconSize.MENU))
@@ -4896,6 +6280,8 @@ class Pane:
 
         self.slot.pack_start(self.body, True, True, 0)
         self.update_title()
+        self.set_watch(False)
+        self.watch_btn.set_visible(app.phone.on)
         self.spawn()
         GLib.timeout_add(150, lambda: ([w.queue_resize() for w in header.get_children()], False)[1])  # single pass avoids repeated SIGWINCH redraws
         self.board = None
@@ -4988,7 +6374,38 @@ class Pane:
         t.set_color_highlight(rgba(THEME["hairline"]))
         t.set_color_highlight_foreground(rgba(c["fg"]))
 
+    def set_watch(self, on):
+        """May a picture of this pane be asked for from your phone?"""
+        phone, old = self.app.phone, self.watch
+        self.watch = secrets.token_urlsafe(9) if on and phone.on else None
+        self.watched_agent = self.agent_now() if self.watch else None
+        if old and phone.link:
+            phone.link.unwatch(old)
+        self.watch_btn.set_tooltip_text("Watched on Telegram: its picture can be asked for from your phone. Click to stop" if self.watch
+                                        else "Not watched on Telegram. Click to allow pictures of this pane on your phone")
+        self.watch_btn.queue_draw()
+
+    def draw_plane(self, w, cr):
+        color = rgba(self.accent if self.watch else THEME["faint"])
+        cr.set_source_rgb(color.red, color.green, color.blue)
+        size = min(w.get_allocated_width(), w.get_allocated_height())
+        cr.translate((w.get_allocated_width() - size) / 2, (w.get_allocated_height() - size) / 2)
+        cr.scale(size / 14, size / 14)
+        for shape in (((0.5, 6.3), (13.5, 0.8), (4.6, 8.0)), ((13.5, 0.8), (10.3, 12.6), (6.6, 9.3)), ((5.0, 8.9), (6.0, 9.8), (5.2, 12.8))):
+            cr.move_to(*shape[0])
+            for point in shape[1:]:
+                cr.line_to(*point)
+            cr.close_path()
+        cr.fill()
+
+    def agent_now(self):
+        """(tool, process) of the agent that runs here, or None."""
+        fg = self.foreground()
+        return (tool_name(fg[1]), fg[0]) if fg and agent_name(fg[1]) else None
+
     def spawn(self):
+        if self.watch:                      # what ran here has ended
+            self.set_watch(False)
         shell = os.environ.get("SHELL", "/bin/bash")
         self.pid = None
         env = dict(os.environ, MOSAIC_PANE=str(self.idx + 1))
@@ -5173,6 +6590,7 @@ class Pane:
         if hit and hit[0] not in self.alarmed:
             self.alarmed = self.alarmed[-49:] + [hit[0]]
             self.app.attention(f"{self.app.pane_label(self)} may be stuck")
+            self.app.tell_phone(self, self.app.pane_label(self), "stuck?")
 
     def stuck(self):
         """(episode, what repeats) while the agent seems to go in circles and you haven't dismissed it, else None."""
@@ -5398,6 +6816,7 @@ class Pane:
         self.term.grab_focus()
 
     def destroy(self):
+        self.set_watch(False)
         if self.window:
             self.window.remove(self.body)
             self.window.destroy()
@@ -5673,7 +7092,7 @@ class Mosaic(Gtk.Window):
         self.panes, self.paneds = [], []
         self.zoomed = self.current = None
         self.asking, self.refused, self.once_allowed = set(), set(), set()
-        self.questions = {}
+        self.questions, self.checks = {}, {}            # checks: (project, command) -> the open question about it
         self.own_copy, self.leads_accept = False, True
         self.connect("focus-in-event", lambda *_: (self.set_urgency_hint(False), False)[1])
         self.tokens, self.sessions, self.budget, self.warned = TokenMeter(), set(), None, 0
@@ -5686,6 +7105,7 @@ class Mosaic(Gtk.Window):
         refresh_agy_models()
         self.sock_path = None
         self.start_server()
+        self.phone = Phone(self)
 
         Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", True)
         self.install_css()
@@ -5779,6 +7199,7 @@ class Mosaic(Gtk.Window):
         self.auto_text = None
         self.connect("delete-event", lambda *_: self.autosave(closing=True) and False)
         self.offer_recovery()
+        self.phone.offer()
 
     # ------------------------------------------------------------ layout --
     def set_layout(self, cols, rows):
@@ -6566,7 +7987,9 @@ class Mosaic(Gtk.Window):
         for p in self.panes:
             p.see_session()
             self.sessions.update(p.sessions)
-        if self.scanning or not (self.sessions or any(p.tasks or p.hidden for p in self.panes)):
+        phone = vars(self).get("phone")
+        told = bool(phone and phone.on)
+        if self.scanning or not (told or self.sessions or any(p.tasks or p.hidden for p in self.panes)):
             return
         self.scanning = True
         sessions, folder = set(self.sessions), self.boss_folder()
@@ -6577,7 +8000,8 @@ class Mosaic(Gtk.Window):
             for p, agent in hidden:
                 p.found = (agent, *find_session(*agent))        # the next look at the pane takes it from there
             self.tokens.scan(sessions)
-            return running_counts(folder, panes), [(p, sid, stuck_talks(sid, time.time()) if sid else []) for p, sid in talks]
+            return running_counts(folder, panes), [(p, sid, stuck_talks(sid, time.time()) if sid else []) for p, sid in talks], \
+                project_tasks(folder) if told else None
 
         def done(error, result):
             self.scanning = False
@@ -6585,7 +8009,9 @@ class Mosaic(Gtk.Window):
                 p.see_session()
             if error:
                 print("mosaic-term: counting tokens:", error, file=sys.stderr)
-            counted, circles = result or ([], [])
+            counted, circles, tasks = result or ([], [], None)
+            if tasks is not None:
+                phone.tasks_seen(tasks)
             self.live = {t.key: live for t, live in counted}
             for t, live in counted:
                 self.warn_task(t, live)
@@ -6610,6 +8036,8 @@ class Mosaic(Gtk.Window):
             self.task_warned[hand_out] = level
             self.attention(f"{task.d['who']}: " + ("budget used up" if level == 2 else "80% of the budget is used")
                            + f" ({budget_used(task.d, live)}), {os.path.basename(task.path)}")
+            if level == 2:
+                Mosaic.tell_phone(self, task.d["pane"], task.d["who"], "over budget", os.path.basename(task.path))
 
     # --------------------------------------------------------------- autosave --
     def autosave(self, closing=False):
@@ -7600,13 +9028,21 @@ class Mosaic(Gtk.Window):
         boss = p.role in (None, "hyper") or (p.role == "lead" and self.layout_theme not in SUPER)
         if event == "approval" and before != "approval":
             self.attention(f"{self.pane_label(p)} needs your approval")
+            self.tell_phone(p, self.pane_label(p), "waits for your approval: decide at the computer")
         elif event == "stop" and boss and before == "working" and since > 60:
             self.attention(f"{self.pane_label(p)} has finished")
+            self.tell_phone(p, self.pane_label(p), "has finished")
         return {"ok": True}
 
     @staticmethod
     def pane_label(p):
         return p.callsign or p.name.lower() or f"pane {p.idx + 1}"
+
+    def tell_phone(self, p, name, state, file=None):
+        """One line on Telegram, when you have connected it. Not tied to AUTO-ALLOW or to what you are looking at."""
+        phone = vars(self).get("phone")
+        if phone:
+            phone.event(p, name, state, file)       # p: a pane or its number
 
     def attention(self, text):
         """Desktop notification, only when you are looking at something else and AUTO-ALLOW is off."""
@@ -7663,6 +9099,11 @@ class Mosaic(Gtk.Window):
         if key in self.once_allowed:
             self.once_allowed.discard(key)
             return "yes"
+        if (*key, cwd) in self.once_allowed:            # from the phone: only for this folder, and not for long
+            self.once_allowed.discard((*key, cwd))
+            sent = vars(self).get("phone_allowed", {}).pop((*key, cwd), None)
+            if sent and since(sent) < CHECK_SECONDS:
+                return "yes"
         _, allowed = self._load_allowed_checks()
         if command in saved_checks(allowed, root) or not self.strict_checks:       # AUTO-ALLOW ON: never a window
             return "yes"
@@ -7678,27 +9119,47 @@ class Mosaic(Gtk.Window):
                           "Always allow", Gtk.ResponseType.ACCEPT)
 
             def answer(_d, r):
-                self.asking.discard(key)
-                if r == Gtk.ResponseType.DELETE_EVENT:
-                    d.destroy()
-                    return
-                if r == Gtk.ResponseType.ACCEPT:
-                    p_cur, cur = self._load_allowed_checks()
-                    if command not in saved_checks(cur, root):
-                        cur[root] = listed(cur.get(root)) + [command]
-                    self._save_allowed_checks(p_cur, cur)
-                    self.refresh_allow_ui()
-                elif r == Gtk.ResponseType.OK:
-                    self.once_allowed.add(key)
-                else:
-                    self.refused.add(key)
-                    self.once_allowed.discard(key)
+                kinds = Gtk.ResponseType
+                Mosaic.decide_check(self, key, {kinds.DELETE_EVENT: None, kinds.ACCEPT: "always", kinds.OK: "once"}.get(r, "refuse"))
                 d.destroy()
+            vars(self).setdefault("checks", {})[key] = {"id": secrets.token_urlsafe(9), "cwd": cwd, "dialog": d}
             d.connect("response", answer)
             self.check_windows = [w for w in getattr(self, "check_windows", []) if w.get_visible()] + [d]
             d.show()
             self.set_urgency_hint(True)
         return "ask"
+
+    def decide_check(self, key, decision, cwd=None, sent=None):
+        """The one place where a check is decided, for the window and the phone. decision: always | once | refuse | None (closed without one).
+        cwd: it comes from the phone, so it counts for this real folder only, until 15 minutes after its message was sent."""
+        root, command = key
+        self.asking.discard(key)
+        question, allowed = vars(self).setdefault("checks", {}).pop(key, None), vars(self).setdefault("phone_allowed", {})
+        if decision in ("always", "once") and key in self.refused:
+            decision = "refuse"
+        if decision == "always" and not cwd:
+            path, saved = self._load_allowed_checks()
+            if command not in saved_checks(saved, root):
+                saved[root] = listed(saved.get(root)) + [command]
+            self._save_allowed_checks(path, saved)
+            self.refresh_allow_ui()
+        elif decision == "once" and cwd:
+            self.once_allowed.add((*key, cwd))
+            allowed[(*key, cwd)] = sent or clock()
+        elif decision == "once":
+            self.once_allowed.add(key)
+        elif decision:
+            self.refused.add(key)
+            for old in [k for k in self.once_allowed if k[:2] == key]:
+                self.once_allowed.discard(old)
+                allowed.pop(old, None)
+        if question:
+            if cwd:
+                question["dialog"].destroy()
+            phone = vars(self).get("phone")
+            if phone:
+                where = "from your phone" if cwd else "at the computer"
+                phone.decided(question["id"], {"always": "Allowed", "once": "Allowed once", None: "Closed"}.get(decision, "Refused") + f" {where}.")
 
     def whoami(self, me):
         if not me:
@@ -7717,6 +9178,7 @@ class Mosaic(Gtk.Window):
 
     def on_destroy(self, *_):
         self.paperbar.stop()
+        self.phone.close()
         if self.sock_path and os.path.exists(self.sock_path):
             os.remove(self.sock_path)
         if getattr(self, "spool", None):
@@ -7899,6 +9361,7 @@ class Mosaic(Gtk.Window):
         item("Save this setup…", "", self.show_save, "document-save-symbolic", into=left)
         item("Load a setup…", "", self.show_load, "document-revert-symbolic", into=left)
         item("Open all panes in folder…", "", self.pick_folder, "folder-symbolic", into=left)
+        item("Telegram…", "", lambda: self.phone.open(), "phone-symbolic", into=left)
 
         # ---- right column: the focused pane & view
         section("PANE", right)
@@ -8139,6 +9602,7 @@ class Mosaic(Gtk.Window):
         self.clock.update()
         self.paperbar.tick()
         self.refresh_crew()
+        self.phone.round()
         for p in self.panes:
             if p.turn and p.is_idle():
                 p.set_turn(None)               # the agent has exited

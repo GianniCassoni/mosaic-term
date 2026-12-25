@@ -5,6 +5,9 @@ import pickle
 import uuid
 
 from helpers import Board, PaneCase, Session, mosaic
+import side_by_side
+
+load_tests = side_by_side.load_tests
 
 TOOLS = ("claude", "codex")
 SAME = "E   assert 3 == 4\n1 failed"

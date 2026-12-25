@@ -163,6 +163,21 @@ If an agent makes the same tool call with the same result 4 times in a row withi
 
 Waiting and polling (`sleep`, `tail -f`, `mosaic task wait` and the like) do not count; when in doubt, Mosaic shows nothing. Claude Code and Codex are watched. **Antigravity is not**: its tool calls are stored together with the conversation text, which Mosaic does not read. An agent that goes round in circles with slightly different calls or results is not noticed either.
 
+## Follow your agents from your phone (Telegram)
+
+**New:** Mosaic can send you a message when a task passes, fails or needs you, and a picture of the panes you choose. It is off until you set it up, and you use your own bot: there is no shared bot and no Mosaic server.
+
+<p align="center"><img src="docs/figures/telegram.svg" alt="Four steps to follow your agents from your phone: make a bot with @BotFather, paste its token into Mosaic, send Mosaic's code to your bot, then watch a pane whose paper plane is lit" width="840"></p>
+
+Do step 1 in Telegram on your computer, then you can copy the token. After step 3, Mosaic asks "Is this you?": click **CONNECT**.
+
+- `/status` lists all panes, `/watch` sends a picture of a pane whose paper plane is lit.
+- A check that waits for you can be answered with **Allow once** or **Refuse**, and a question from the top agent by replying to it.
+- You can't type into an agent or approve its own permission prompts from the phone.
+- After every start of Mosaic, one click connects it again.
+
+**Before you use it:** bot chats are not end-to-end encrypted, and programs running under your account, including your agents, can read the saved token. So far it has been tested only against a simulated Telegram server. All details: [docs/telegram.md](docs/telegram.md).
+
 ## Layouts
 
 <p align="center"><img src="docs/figures/layouts.svg" alt="Built-in layouts: plain grid, orchestrator with three workers, superMosaic with planner and three teams, Blackboard with a live board and two teams, and Paper with an agent beside a PDF viewer" width="840"></p>

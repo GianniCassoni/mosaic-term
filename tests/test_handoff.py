@@ -4,6 +4,9 @@ import os
 import re
 
 from helpers import HOME, QuestionCase, git, mosaic, watch_open
+import side_by_side
+
+load_tests = side_by_side.load_tests
 
 FIELDS = ("Check", "Freeze", "Files", "After", "Budget")
 GOAL = "make the solver faster near the wall"

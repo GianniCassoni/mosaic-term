@@ -16,6 +16,9 @@ import unittest
 
 from fake_agy import NEON
 from helpers import PRETEND, PROGRAM, TEMP
+import side_by_side
+
+load_tests = side_by_side.load_tests
 
 BIN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin")
 OPUS, CODEX = "claude-opus-4-5-20250929", "gpt-5-codex"

@@ -3,6 +3,9 @@ import types
 import unittest
 
 from helpers import ProjectCase, mosaic
+import side_by_side
+
+load_tests = side_by_side.load_tests
 
 
 class ParseBudget(unittest.TestCase):
